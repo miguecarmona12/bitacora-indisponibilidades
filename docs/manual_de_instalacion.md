@@ -59,20 +59,20 @@ ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=10080
 
 # Frontend
-VITE_API_BASE_URL=http://localhost:8000
+VITE_API_URL=http://localhost:8000
 ```
 
 ### Paso 4: Iniciar la Aplicación
 
 ```bash
 # Construir imágenes
-docker-compose build
+docker compose build
 
 # Iniciar servicios
-docker-compose up -d
+docker compose up -d
 
 # Verificar estado
-docker-compose ps
+docker compose ps
 ```
 
 Esperarás algo como:
@@ -97,22 +97,44 @@ react_frontend      npm run dev               Up 5 seconds
 
 ```bash
 # Todos los logs
-docker-compose logs -f
+docker compose logs -f
 
 # Solo backend
-docker-compose logs -f backend
+docker compose logs -f backend
 
 # Solo base de datos
-docker-compose logs -f db
+docker compose logs -f db
 ```
+
+### Persistencia de datos
+
+PostgreSQL guarda la base de datos en la carpeta `postgres_data` de la raíz del proyecto. Esa carpeta queda en el equipo host y no se elimina al detener o recrear los contenedores con `docker compose down` o `docker compose up`.
+
+No borres `postgres_data` ni uses `docker compose down -v` para reiniciar la aplicación: esa opción elimina volúmenes y puede borrar datos. Haz copias de seguridad periódicas:
+
+```bash
+docker exec postgres_db pg_dump -U postgres -d bitacora > backup.sql
+```
+
+Si ya tenías información en otra ubicación, respáldala antes de cambiar el montaje y restaura la copia después de iniciar PostgreSQL:
+
+```bash
+# Respaldar antes de recrear el contenedor
+docker exec postgres_db pg_dump -U postgres -d bitacora > backup.sql
+
+# Restaurar después de iniciar PostgreSQL con el nuevo montaje
+docker exec -i postgres_db psql -U postgres -d bitacora < backup.sql
+```
+
+En PowerShell, para restaurar, usa `Get-Content .\backup.sql | docker exec -i postgres_db psql -U postgres -d bitacora`. En AWS, si el proyecto está en `/opt/bitacora`, la carpeta de datos continúa siendo `/opt/bitacora/postgres_data`.
 
 ###  Detener la Aplicación
 
 ```bash
-docker-compose stop
+docker compose stop
 
 # O bajar completamente
-docker-compose down
+docker compose down
 ```
 
 ---
@@ -356,11 +378,10 @@ nano .env
 
 ```bash
 # Ver logs detallados
-docker-compose logs db
+docker compose logs db
 
-# Limpiar volúmenes (DESTRUCTIVO)
-docker-compose down -v
-docker-compose up -d db
+# Reiniciar PostgreSQL sin borrar la carpeta de datos
+docker compose restart db
 ```
 
 ### Problema: Frontend muestra error de API

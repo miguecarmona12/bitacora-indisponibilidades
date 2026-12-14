@@ -196,9 +196,11 @@ class ConfiguracionItem(BaseModel):
     label: str
     descripcion: Optional[str] = None
     tipo: str = "text"  # text | password | number
+    min: Optional[int] = None
+    max: Optional[int] = None
     secreto: bool = False
     valor: Optional[str] = None  # enmascarado si es secreto
-    origen: Optional[str] = None  # "bd" (panel) | "env" (entorno) | None (sin valor)
+    origen: Optional[str] = None  # "bd" (panel) | "env" (entorno) | "default" | None
     configurado: bool = False
 
 
@@ -260,6 +262,21 @@ class FeatureFlagResponse(BaseModel):
 class FeatureFlagUpdate(BaseModel):
     activo: bool
 
+# --- AI CONFIG ---
+class AIConfigResponse(BaseModel):
+    provider: str
+    model: Optional[str] = None
+    api_key_set: bool          # True si hay una key guardada (nunca se devuelve el valor real)
+    base_url: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    model_config = ConfigDict(from_attributes=True)
+
+class AIConfigUpdate(BaseModel):
+    provider: str
+    model: Optional[str] = None
+    api_key: Optional[str] = None   # None = no cambiar la key existente
+    base_url: Optional[str] = None
+
 # --- NOTIFICACIONES ---
 class NotificacionResponse(BaseModel):
     id: int
@@ -281,5 +298,4 @@ class AdjuntoResponse(BaseModel):
     filename: str
     uploaded_at: datetime
     model_config = ConfigDict(from_attributes=True)
-
 

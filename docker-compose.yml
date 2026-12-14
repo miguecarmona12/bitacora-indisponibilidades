@@ -13,7 +13,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - /opt/bitacora/postgres_data:/var/lib/postgresql/data
+      - ./postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d bitacora"]
       interval: 10s
@@ -39,7 +39,8 @@ services:
       AI_PROVIDER: ${AI_PROVIDER:-gemini}
       AI_API_KEY: ${AI_API_KEY}
       AI_BASE_URL: ${AI_BASE_URL}
-      AI_MODEL: ${AI_MODEL:-gpt-3.5-turbo}
+      AI_MODEL: ${AI_MODEL:-gemini-2.5-flash}
+      AI_MAX_TOKENS: ${AI_MAX_TOKENS:-4000}
       FRONTEND_URL: https://bita.ux.local,http://localhost:5173
       SMTP_HOST: ${SMTP_HOST}
       SMTP_PORT: ${SMTP_PORT:-587}
@@ -64,7 +65,7 @@ services:
     build:
       context: ./frontend
       args:
-        VITE_API_URL: https://bita-backend.ux.local
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     container_name: react_frontend
     restart: always
     depends_on:
@@ -74,7 +75,7 @@ services:
     environment:
       TZ: America/Bogota
       # Allow overriding at deploy time by setting the VITE_API_URL env var
-      VITE_API_URL: ${VITE_API_URL:-https://bita-backend.ux.local}
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     networks:
       - bitacora_network
 

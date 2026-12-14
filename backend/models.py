@@ -141,3 +141,15 @@ class Configuracion(Base):
     actualizado_en = Column(DateTime, default=datetime.datetime.now, onupdate=datetime.datetime.now)
     actualizado_por = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
 
+
+class AIConfig(Base):
+    """Configuración del proveedor de IA almacenada en base de datos.
+    Solo debe existir una fila (singleton). La API key se guarda cifrada en texto
+    pero queda fuera del código fuente y del .env una vez configurada desde la UI."""
+    __tablename__ = "ai_config"
+    id = Column(Integer, primary_key=True, index=True)
+    provider = Column(String(50), nullable=False, default="gemini")   # gemini | openai | openai-compatible
+    model = Column(String(100), nullable=True)                         # nombre del modelo
+    api_key = Column(Text, nullable=True)                              # clave de la API
+    base_url = Column(Text, nullable=True)                             # URL base (solo para OpenAI-compatible)
+    updated_at = Column(DateTime, default=datetime.datetime.now, onupdate=datetime.datetime.now)

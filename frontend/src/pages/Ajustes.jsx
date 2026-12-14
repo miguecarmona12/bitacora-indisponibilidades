@@ -53,9 +53,7 @@ const STYLES = `
 `;
 
 const FEATURES = [
-  { flag: 'chat_ia', label: 'Chat IA', desc: 'Asistente inteligente para reportar incidentes' },
   { flag: 'onboarding', label: 'Tour de bienvenida', desc: 'Guía interactiva al iniciar sesión' },
-
 ];
 
 const CATEGORIAS = [
@@ -180,6 +178,7 @@ const Ajustes = () => {
 
   const itemsCategoria = configItems.filter(i => i.categoria === catActiva);
   const hayCambios = dirty.size > 0;
+  const chatIA = flags.find(f => f.flag === 'chat_ia');
 
   return (
     <div className="aj-root aj-bg min-h-screen pt-20 px-4 pb-16">
@@ -312,6 +311,21 @@ const Ajustes = () => {
                   {CATEGORIAS.find(c => c.id === catActiva)?.desc}
                 </p>
 
+                {catActiva === 'ia' && (
+                  <div className="flex items-center justify-between" style={{ padding: '4px 0 12px', borderBottom: '1px solid var(--border)' }}>
+                    <div>
+                      <p style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-1)' }}>Chat IA</p>
+                      <p style={{ fontSize: 11.5, color: 'var(--text-3)', marginTop: 1 }}>Asistente inteligente para reportar incidentes</p>
+                    </div>
+                    <button
+                      onClick={() => chatIA && toggle(chatIA.flag, chatIA.activo)}
+                      className={`aj-toggle ${chatIA?.activo ? 'on' : 'off'}`}
+                      title={chatIA?.activo ? 'Desactivar' : 'Activar'}
+                      disabled={loading || !chatIA}
+                    />
+                  </div>
+                )}
+
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
                   {itemsCategoria.map(item => (
                     <div key={item.clave}>
@@ -326,7 +340,7 @@ const Ajustes = () => {
                             color: item.origen === 'bd' ? 'var(--violet)' : 'var(--text-3)',
                             letterSpacing: '.04em',
                           }}>
-                            {item.origen === 'bd' ? 'BD' : 'ENV'}
+                            {item.origen === 'bd' ? 'BD' : item.origen === 'default' ? 'DEF' : 'ENV'}
                           </span>
                         )}
                       </div>
@@ -343,7 +357,10 @@ const Ajustes = () => {
                         </div>
                       ) : (
                         <input
-                          type={item.secreto ? 'password' : (item.tipo === 'number' ? 'text' : 'text')}
+                          type={item.secreto ? 'password' : item.tipo === 'number' ? 'number' : 'text'}
+                          min={item.min}
+                          max={item.max}
+                          step={item.tipo === 'number' ? 1 : undefined}
                           placeholder={item.secreto ? (item.valor || '••••') : (item.valor || item.descripcion || '')}
                           value={formValues[item.clave] ?? ''}
                           onChange={e => marcarDirty(item.clave, e.target.value)}

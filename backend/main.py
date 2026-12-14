@@ -193,6 +193,21 @@ try:
 except Exception:
     pass
 
+try:
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS ai_config (
+                id SERIAL PRIMARY KEY,
+                provider VARCHAR(50) NOT NULL DEFAULT 'gemini',
+                model VARCHAR(100),
+                api_key TEXT,
+                base_url TEXT,
+                updated_at TIMESTAMP DEFAULT NOW()
+            )
+        """))
+except Exception:
+    pass
+
 # ==============================
 # WEBSOCKET
 # ==============================
@@ -288,20 +303,44 @@ def openai_request(path: str, body: dict, api_key: str, base_url: str):
         raise RuntimeError(f"OpenAI request failed: {e.reason}")
 
 
+AI_MAX_TOKENS_DEFAULT = 4000
+AI_MAX_TOKENS_LIMIT = 32768
+
+
+def parse_ai_max_tokens(value: str | None) -> int:
+    if value is None or not value.strip():
+        return AI_MAX_TOKENS_DEFAULT
+    try:
+        max_tokens = int(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError("debe ser un número entero") from e
+    if not 1 <= max_tokens <= AI_MAX_TOKENS_LIMIT:
+        raise ValueError(f"debe estar entre 1 y {AI_MAX_TOKENS_LIMIT}")
+    return max_tokens
+
+
+def get_ai_max_tokens(db: Session = None) -> int:
+    value = get_config_valor(db, "AI_MAX_TOKENS") if db is not None else os.getenv("AI_MAX_TOKENS")
+    try:
+        return parse_ai_max_tokens(value)
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=f"Configuración AI_MAX_TOKENS inválida: {e}") from e
+
+
 def ensure_ai_config(db: Session = None):
     provider, api_key, base_url, model = get_ai_settings(db)
     if provider == "gemini":
         if not api_key:
             raise HTTPException(status_code=500, detail="GEMINI_API_KEY no configurado en el backend")
         genai.configure(api_key=api_key)
-        return provider, model or "gemini-2.5-flash"
+        return provider, model or "gemini-2.5-flash", get_ai_max_tokens(db)
 
     if provider in ["openai", "modelarts", "openai-compatible"]:
         if not api_key:
             raise HTTPException(status_code=500, detail="AI_API_KEY no configurado en el backend")
         if not base_url:
             raise HTTPException(status_code=500, detail="AI_BASE_URL no configurado en el backend")
-        return provider, model or "gpt-3.5-turbo"
+        return provider, model or "gpt-3.5-turbo", get_ai_max_tokens(db)
 
     raise HTTPException(status_code=500, detail=f"AI_PROVIDER desconocido: {provider}")
 
@@ -368,6 +407,8 @@ CATALOGO_CONFIG = [
      "descripcion": "Endpoint OpenAI-compatible (ej: https://api.modelarts-maas.com/openai/v1)", "tipo": "text", "secreto": False},
     {"clave": "AI_MODEL", "categoria": "ia", "label": "Modelo de IA",
      "descripcion": "Identificador del modelo (ej: deepseek-v3.2)", "tipo": "text", "secreto": False},
+    {"clave": "AI_MAX_TOKENS", "categoria": "ia", "label": "Tokens máximos por respuesta",
+     "descripcion": "Límite de tokens de salida por respuesta de IA (1–32768). No limita los tokens de entrada ni el consumo acumulado.", "tipo": "number", "min": 1, "max": 32768, "default": str(AI_MAX_TOKENS_DEFAULT), "secreto": False},
     # --- GLPI ---
     {"clave": "GLPI_BASE_URL", "categoria": "glpi", "label": "URL de GLPI",
      "descripcion": "URL base de la instancia de GLPI", "tipo": "text", "secreto": False},
@@ -596,6 +637,8 @@ def get_configuracion(db: Session = Depends(get_db), current_user: models.Usuari
             valor, origen = valor_bd, "bd"
         elif valor_env is not None and valor_env.strip():
             valor, origen = valor_env.strip(), "env"
+        elif item.get("default") is not None:
+            valor, origen = item["default"], "default"
         else:
             valor, origen = None, None
         items.append(schemas.ConfiguracionItem(
@@ -604,6 +647,8 @@ def get_configuracion(db: Session = Depends(get_db), current_user: models.Usuari
             label=item["label"],
             descripcion=item.get("descripcion"),
             tipo=item["tipo"],
+            min=item.get("min"),
+            max=item.get("max"),
             secreto=item["secreto"],
             valor=_enmascarar(valor) if (item["secreto"] and valor) else valor,
             origen=origen,
@@ -619,6 +664,11 @@ def update_configuracion(body: schemas.ConfiguracionUpdate, db: Session = Depend
     for clave, valor in body.valores.items():
         if valor is None:
             continue
+        if clave == "AI_MAX_TOKENS":
+            try:
+                parse_ai_max_tokens(valor)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=f"AI_MAX_TOKENS {e}") from e
         fila = db.query(models.Configuracion).filter(models.Configuracion.clave == clave).first()
         valor_limpio = str(valor).strip()
         if fila is None:
@@ -1343,7 +1393,7 @@ def analizar_incidente_ia(
     
     # 2. Configurar proveedor de IA
     provider, api_key, base_url, model_name = get_ai_settings(db)
-    provider, model_name = ensure_ai_config(db)
+    provider, model_name, max_output_tokens = ensure_ai_config(db)
     
     fecha_actual_iso = datetime.now().isoformat()
     
@@ -1447,7 +1497,8 @@ def analizar_incidente_ia(
                 f"Analiza e identifica los datos de indisponibilidad en el siguiente reporte: '{datos.prompt}'",
                 generation_config=genai.GenerationConfig(
                     response_mime_type="application/json",
-                    response_schema=raw_schema
+                    response_schema=raw_schema,
+                    max_output_tokens=max_output_tokens,
                 )
             )
             parsed_data = json.loads(response.text)
@@ -1461,7 +1512,7 @@ def analizar_incidente_ia(
                 "messages": messages,
                 "response_format": {"type": "json_object"},
                 "temperature": 0.1,
-                "max_tokens": 2000
+                "max_tokens": max_output_tokens
             }
             result = openai_request("chat/completions", body, api_key, base_url)
             raw_content = result["choices"][0]["message"].get("content", "")
@@ -1523,7 +1574,7 @@ def chat_asesor_ia(
     
     # 3. Configurar proveedor de IA
     provider, api_key, base_url, model_name = get_ai_settings(db)
-    provider, model_name = ensure_ai_config(db)
+    provider, model_name, max_output_tokens = ensure_ai_config(db)
     
     fecha_actual_iso = datetime.now().isoformat()
     empresa_fijada_id = current_user.empresa_id if current_user.rol == "tecnico" else None
@@ -1666,7 +1717,8 @@ def chat_asesor_ia(
                 contents,
                 generation_config=genai.GenerationConfig(
                     response_mime_type="application/json",
-                    response_schema=raw_schema
+                    response_schema=raw_schema,
+                    max_output_tokens=max_output_tokens,
                 )
             )
             parsed_res = json.loads(response.text)
@@ -1681,7 +1733,7 @@ def chat_asesor_ia(
                 "messages": messages,
                 "response_format": {"type": "json_object"},
                 "temperature": 0.1,
-                "max_tokens": 4000
+                "max_tokens": max_output_tokens
             }
             result = openai_request("chat/completions", body, api_key, base_url)
             raw_content = result["choices"][0]["message"].get("content", "")
