@@ -7,9 +7,10 @@
 #   2. New + → Blueprint → selecciona este repositorio
 #   3. Render pedirá AI_API_KEY, AI_BASE_URL y AI_MODEL
 #      (se copian del .env local, NO se suben al repo)
-#   4. Deploy → URLs finales:
-#        Frontend: https://bitacora-frontend.onrender.com
-#        Backend:  https://bitacora-backend.onrender.com/docs
+#   4. Deploy → URLs reales (nombres con sufijo porque los originales
+#      ya estaban tomados por otros usuarios de Render):
+#        Frontend: https://bitacora-frontend-l1vc.onrender.com
+#        Backend:  https://bitacora-backend-orl6.onrender.com/health
 #
 # Notas del plan gratuito (sin tarjeta de crédito):
 #   - PostgreSQL free expira a los 30 días (suficiente para la demo)
@@ -40,10 +41,8 @@ services:
       - key: TZ
         value: America/Bogota
       - key: FRONTEND_URL
-        # CORS: debe coincidir con la URL real del frontend en Render.
-        # Si Render asigna otra URL (p. ej. bitacora-frontend-abc123),
-        # actualiza este valor en Dashboard → Backend → Environment.
-        value: https://bitacora-frontend.onrender.com
+        # CORS: URL real del frontend en Render (con sufijo -l1vc)
+        value: https://bitacora-frontend-l1vc.onrender.com
       - key: ADMIN_PASSWORD
         value: admin123
       # Config IA — misma que usa tu .env local (proveedor openai/ModelArts).
@@ -67,14 +66,9 @@ services:
     runtime: static
     rootDir: frontend
     # Reescribe env-config.js apuntando al backend real y compila
-    buildCommand: sed -i "s|http://localhost:8000|https://$VITE_API_URL|" public/env-config.js && npm install && npm run build
+    # (URL con sufijo -orl6: la propiedad "host" de Render no incluye el dominio)
+    buildCommand: sed -i "s|http://localhost:8000|https://bitacora-backend-orl6.onrender.com|" public/env-config.js && npm install && npm run build
     staticPublishPath: ./dist
-    envVars:
-      - key: VITE_API_URL
-        fromService:
-          type: web
-          name: bitacora-backend
-          property: host
     # SPA: todas las rutas sirven index.html (React Router)
     routes:
       - type: rewrite
