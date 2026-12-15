@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { toast } from 'sonner';
 import { bitacoraService } from '../services/api';
 import {
   PlusCircle, Building2, Server, AppWindow, FolderTree,
@@ -8,33 +9,6 @@ import {
 /* ─── Estilos — mismo sistema que Bitacora.jsx ─────────────────────────────── */
 const STYLES = `
   @import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap');
-
-  :root {
-    --violet:      #7c3aed;
-    --violet-mid:  #8b5cf6;
-    --violet-soft: #f5f3ff;
-    --fuchsia:     #a21caf;
-    --fuchsia-soft:#fdf4ff;
-    --pink:        #be185d;
-    --pink-soft:   #fdf2f8;
-    --orange:      #c2410c;
-    --orange-soft: #fff7ed;
-    --surface:     #ffffff;
-    --surface-2:   #fafafa;
-    --surface-3:   #f4f4f5;
-    --border:      #e4e4e7;
-    --border-2:    rgba(124,58,237,0.13);
-    --text-1:      #09090b;
-    --text-2:      #52525b;
-    --text-3:      #a1a1aa;
-    --shadow-sm:   0 1px 2px rgba(0,0,0,0.05);
-    --shadow-md:   0 4px 16px rgba(0,0,0,0.06), 0 1px 3px rgba(0,0,0,0.04);
-    --shadow-lg:   0 20px 40px rgba(0,0,0,0.08), 0 4px 12px rgba(0,0,0,0.05);
-    --radius-sm:   6px;
-    --radius-md:   10px;
-    --radius-lg:   14px;
-    --radius-xl:   18px;
-  }
 
   .cfg-root * { font-family: 'Geist', sans-serif; box-sizing: border-box; -webkit-font-smoothing: antialiased; }
   .cfg-mono   { font-family: 'Geist Mono', monospace !important; }
@@ -131,24 +105,23 @@ const STYLES = `
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     overflow: hidden;
-    height: 260px;
+    max-height: 400px;
+    min-height: 100px;
     overflow-y: auto;
   }
   .cfg-list-item {
-    display: flex; align-items: center; justify-content: space-between;
+    display: flex; align-items: flex-start;
     padding: 10px 14px;
     border-bottom: 1px solid var(--border);
     background: var(--surface);
     transition: background 0.1s ease;
-    gap: 8px;
   }
   .cfg-list-item:last-child { border-bottom: none; }
   .cfg-list-item:hover { background: var(--surface-2); }
-  .cfg-list-item:hover .cfg-edit-btn { opacity: 1; }
 
   .cfg-item-name {
     font-size: 13px; font-weight: 500;
-    color: var(--text-1); truncate: true;
+    color: var(--text-1);
     flex: 1; overflow: hidden;
     white-space: nowrap; text-overflow: ellipsis;
   }
@@ -162,7 +135,7 @@ const STYLES = `
     display: inline-flex; align-items: center; justify-content: center;
     cursor: pointer; color: var(--text-3);
     transition: all .13s ease;
-    opacity: 0; flex-shrink: 0;
+    opacity: 1; flex-shrink: 0;
   }
   .cfg-edit-btn:hover { color: var(--violet); background: var(--violet-soft); border-color: #ddd6fe; }
 
@@ -172,7 +145,7 @@ const STYLES = `
     font-size: 10px; font-weight: 600;
     letter-spacing: .03em;
     padding: 2px 7px; border-radius: 4px;
-    white-space: nowrap; flex-shrink: 0;
+    white-space: nowrap; flex-shrink: 1;
   }
 
   /* ── Scrollbar — lista de ítems ── */
@@ -271,6 +244,12 @@ const STYLES = `
     display: inline-flex; align-items: center; justify-content: center;
     padding: 0 6px;
   }
+
+  .dark .cfg-list::-webkit-scrollbar-thumb { background: #3a3a5c; }
+  .dark .cfg-list::-webkit-scrollbar-thumb:hover { background: #4a4a6c; }
+  .dark .cfg-check-item input[type="checkbox"] { border-color: #4a4a6c; background: var(--surface-2); }
+  .dark .cfg-list-item:hover { background: var(--surface-3); }
+  .dark .cfg-edit-btn { border-color: var(--border); }
 `;
 
 /* ─── Config de paneles ─────────────────────────────────────────────────────── */
@@ -386,7 +365,7 @@ const Configuracion = () => {
       setNuevaEmpresa('');
       showFlash('empresa', 'Empresa creada');
       fetchData();
-    } catch { alert('Error: puede que ya exista.'); }
+    } catch { toast.error('Error: puede que ya exista.'); }
   };
 
   const handleCrearAplicacion = async (e) => {
@@ -400,7 +379,7 @@ const Configuracion = () => {
       setNuevaAplicacion(''); setAplicacionEmpresas([]);
       showFlash('aplicacion', 'Aplicación creada');
       fetchData();
-    } catch { alert('Error: puede que ya exista.'); }
+    } catch { toast.error('Error: puede que ya exista.'); }
   };
 
   const handleCrearCategoria = async (e) => {
@@ -411,13 +390,13 @@ const Configuracion = () => {
       setNuevaCategoria('');
       showFlash('categoria', 'Categoría creada');
       fetchData();
-    } catch { alert('Error: puede que ya exista.'); }
+    } catch { toast.error('Error: puede que ya exista.'); }
   };
 
   const handleCrearProducto = async (e) => {
     e.preventDefault();
     if (!nuevoProducto.trim() || !productoCategoria) {
-      alert('Ingresa el nombre y selecciona una categoría.');
+      toast.warning('Ingresa el nombre y selecciona una categoría.');
       return;
     }
     try {
@@ -428,7 +407,7 @@ const Configuracion = () => {
       setNuevoProducto(''); setProductoCategoria('');
       showFlash('producto', 'Producto creado');
       fetchData();
-    } catch { alert('Error: puede que ya exista.'); }
+    } catch { toast.error('Error: puede que ya exista.'); }
   };
 
   /* ── Editar ───────────────────────────────────────────────────────────── */
@@ -467,7 +446,7 @@ const Configuracion = () => {
       }
       setEditItem(null);
       fetchData();
-    } catch { alert('Error al actualizar. Verifique que el nombre no esté repetido.'); }
+    } catch { toast.error('Error al actualizar. Verifique que el nombre no esté repetido.'); }
   };
 
   /* ── Panel metadata ───────────────────────────────────────────────────── */
@@ -662,25 +641,29 @@ const Configuracion = () => {
               {aplicaciones.length === 0
                 ? <div className="cfg-empty"><AppWindow size={20} /><span>Sin aplicaciones</span></div>
                 : aplicaciones.map(app => (
-                  <div key={app.id} className="cfg-list-item">
-                    <span className="cfg-item-name">{app.nombre}</span>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      {app.empresas && app.empresas.length > 0
-                        ? app.empresas.map(e => (
-                          <span key={e.id} className="cfg-badge"
-                            style={{ background: '#f5f3ff', color: '#6d28d9', border: '1px solid #ddd6fe', fontSize: 9, padding: '2px 6px' }}>
-                            {e.nombre}
-                          </span>
-                        ))
-                        : <span className="cfg-badge" style={{ background: 'var(--surface-3)', color: 'var(--text-3)', border: '1px solid var(--border)', fontSize: 9, padding: '2px 6px' }}>
-                            Global
-                          </span>
-                      }
-                      <button className="cfg-edit-btn" onClick={() => handleEditClick('aplicacion', app)}>
-                        <Pencil size={12} />
-                      </button>
+                    <div key={app.id} className="cfg-list-item">
+                      <div className="flex flex-col gap-2 w-full min-w-0">
+                        <div className="flex items-center gap-3 w-full min-w-0">
+                          <span className="cfg-item-name min-w-0">{app.nombre}</span>
+                          <button className="cfg-edit-btn" onClick={() => handleEditClick('aplicacion', app)}>
+                            <Pencil size={12} />
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1 w-full">
+                          {app.empresas && app.empresas.length > 0
+                            ? app.empresas.map(e => (
+                              <span key={e.id} className="cfg-badge"
+                                style={{ background: '#f5f3ff', color: '#6d28d9', border: '1px solid #ddd6fe', fontSize: 9, padding: '2px 6px' }}>
+                                {e.nombre}
+                              </span>
+                            ))
+                            : <span className="cfg-badge" style={{ background: 'var(--surface-3)', color: 'var(--text-3)', border: '1px solid var(--border)', fontSize: 9, padding: '2px 6px' }}>
+                                Global
+                              </span>
+                          }
+                        </div>
+                      </div>
                     </div>
-                  </div>
                 ))
               }
             </div>

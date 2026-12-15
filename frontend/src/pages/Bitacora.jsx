@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
+import { toast } from 'sonner';
 import { bitacoraService, authService } from '../services/api';
 import {
-  Calendar, Clock, FileText, AlertTriangle,
+  Calendar, Clock, FileText, AlertTriangle, AlertCircle,
   ChevronLeft, ChevronRight, Pencil, Trash2, X,
-  Plus, Zap, CheckCircle2, Hash
+  Plus, Zap, CheckCircle2, Hash, Download
 } from 'lucide-react';
 
 /* ─── Estilos globales ─────────────────────────────────────────────────────── */
@@ -132,6 +133,26 @@ const STYLES = `
     display: inline-flex; align-items: center; gap: 3px;
   }
 
+  .bita-glpi-ok {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px; font-weight: 700;
+    background: linear-gradient(135deg, #dcfce7, #d1fae5);
+    color: #15803d;
+    border: 1px solid rgba(21,128,61,0.18);
+    padding: 2px 7px; border-radius: 6px;
+    display: inline-flex; align-items: center; gap: 3px;
+  }
+
+  .bita-glpi-pending {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px; font-weight: 700;
+    background: linear-gradient(135deg, #fef3c7, #fde68a);
+    color: #b45309;
+    border: 1px solid rgba(180,83,9,0.18);
+    padding: 2px 7px; border-radius: 6px;
+    display: inline-flex; align-items: center; gap: 3px;
+  }
+
   .bita-duration {
     background: linear-gradient(135deg, #fef2f2, #fce7f3);
     color: #b91c1c;
@@ -170,6 +191,16 @@ const STYLES = `
     100% { opacity: 0; }
   }
   .bita-flash { animation: bita-flash 2.2s ease forwards; }
+
+  .bita-bg { background-color: var(--surface); }
+  .bita-card { background: color-mix(in srgb, var(--surface) 88%, transparent); border-color: color-mix(in srgb, var(--violet-mid) 15%, transparent); box-shadow: 0 4px 28px color-mix(in srgb, var(--violet) 8%, transparent), 0 1px 3px color-mix(in srgb, rgba(0,0,0) 4%, transparent); }
+  .bita-thead th { background: linear-gradient(to bottom, var(--violet-soft), var(--violet-soft)); }
+  .bita-input { color: var(--text-1); background: var(--surface); border-color: var(--border); }
+  .bita-input:focus { border-color: var(--violet-mid) !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--violet-mid) 11%, transparent); }
+  .bita-tr:hover { background: color-mix(in srgb, var(--violet-mid) 4%, transparent); }
+  .bita-page-btn:not(.active):not(:disabled) { background: var(--surface); color: var(--text-2); border-color: color-mix(in srgb, var(--violet-mid) 20%, transparent); }
+  .bita-page-btn:not(.active):not(:disabled):hover { border-color: var(--violet-mid); color: var(--violet-mid); background: var(--violet-soft); }
+  .bita-page-btn:disabled { background: var(--surface-3); }
 `;
 
 /* ─── Pill colors per field ─────────────────────────────────────────────────── */
@@ -199,15 +230,23 @@ const Bitacora = () => {
   const [currentPage,      setCurrentPage]      = useState(1);
   const [editingIncidente, setEditingIncidente]  = useState(null);
   const [editFormData,     setEditFormData]      = useState({});
+  const [cerrarGlpi,       setCerrarGlpi]        = useState(true);
+  const [editCerrarGlpi,   setEditCerrarGlpi]    = useState(true);
   const [submitting,       setSubmitting]        = useState(false);
+  const [loading,          setLoading]           = useState(true);
+  const [error,            setError]             = useState(null);
   const [successFlash,     setSuccessFlash]      = useState(false);
   const [productSearch,    setProductSearch]     = useState('');
+  const [adjuntos,         setAdjuntos]          = useState([]);
+  const [subiendoAdjunto,  setSubiendoAdjunto]   = useState(false);
 
   const [filterEmpresa,    setFilterEmpresa]     = useState('');
   const [filterAplicacion, setFilterAplicacion]  = useState('');
   const [filterProducto,   setFilterProducto]    = useState('');
   const [filterTipo,       setFilterTipo]        = useState('');
   const [filterOrigen,     setFilterOrigen]      = useState('');
+  const [filterFechaDesde, setFilterFechaDesde]  = useState('');
+  const [filterFechaHasta, setFilterFechaHasta]  = useState('');
 
   const itemsPerPage = 15;
 
@@ -219,24 +258,47 @@ const Bitacora = () => {
     motivo: '', solucion: '', ticket: '',
     tipo_afectacion: 'Caída Total',
     origen_afectacion: 'Aliado / Tercero',
+    causa_raiz: '', accion_correctiva: '', estado: 'abierto',
     mes_reporte: new Date().toLocaleString('es-ES', { month: 'long', year: 'numeric' })
   });
 
   /* ── Fetch ─────────────────────────────────────────────────────────────── */
   const fetchData = async () => {
+    setLoading(true); setError(null);
     try {
       const [i, p, c, a, e] = await Promise.all([
-        bitacoraService.getIncidentes(),
+        bitacoraService.getIncidentes({
+          fecha_desde: filterFechaDesde || undefined,
+          fecha_hasta: filterFechaHasta || undefined,
+          empresa_id: filterEmpresa || undefined,
+          aplicacion_id: filterAplicacion || undefined,
+          producto_id: filterProducto || undefined,
+        }),
         bitacoraService.getProductos(),
         bitacoraService.getCategorias(),
         bitacoraService.getAplicaciones(),
         bitacoraService.getEmpresas(),
       ]);
       setIncidentes(i); setProductos(p); setCategorias(c); setAplicaciones(a); setEmpresas(e);
-    } catch (err) { console.error(err); }
+    } catch (err) { setError(err.response?.data?.detail || 'Error al cargar datos'); }
+    finally { setLoading(false); }
   };
 
   useEffect(() => { fetchData(); }, []);
+
+  useEffect(() => {
+    if (empresas.length > 0 && formData.empresa_ids.length === 0) {
+      setFormData(prev => ({ ...prev, empresa_ids: empresas.map(e => e.id) }));
+    }
+  }, [empresas]);
+
+  useEffect(() => { fetchData(); }, [filterEmpresa, filterAplicacion, filterProducto, filterFechaDesde, filterFechaHasta]);
+
+  useEffect(() => {
+    if (editingIncidente) {
+      bitacoraService.getAdjuntos(editingIncidente.id).then(setAdjuntos).catch(() => setAdjuntos([]));
+    }
+  }, [editingIncidente]);
 
   // Recalcular duración para la creación
   useEffect(() => {
@@ -272,10 +334,12 @@ const Bitacora = () => {
   /* ── Submit nuevo ──────────────────────────────────────────────────────── */
   const handleSubmit = async (e) => {
     e.preventDefault();
-    const hasAny = formData.empresa_ids.length > 0 || formData.aplicacion_ids.length > 0
-      || formData.categoria_ids.length > 0 || formData.producto_ids.length > 0;
-    if (!hasAny || !formData.duracion_minutos) {
-      alert('Selecciona al menos un elemento afectado y la duración.');
+    if (!formData.duracion_minutos || parseFloat(formData.duracion_minutos) <= 0) {
+      toast.warning('La duración debe ser mayor a 0. Ajusta las fechas de inicio y fin.');
+      return;
+    }
+    if (!formData.empresa_ids.length && !formData.aplicacion_ids.length && !formData.categoria_ids.length && !formData.producto_ids.length) {
+      toast.warning('Selecciona al menos una empresa, aplicación, categoría o producto.');
       return;
     }
     setSubmitting(true);
@@ -307,23 +371,32 @@ const Bitacora = () => {
             empresa_id: empId, aplicacion_id: appId,
             categoria_id: c.catId, producto_id: c.prodId,
             duracion_minutos: parseFloat(formData.duracion_minutos),
-            fecha_inicio: new Date(formData.fecha_inicio).toISOString(),
-            fecha_fin: formData.fecha_fin ? new Date(formData.fecha_fin).toISOString() : null,
+            fecha_inicio: formData.fecha_inicio ? formData.fecha_inicio + ':00' : null,
+            fecha_fin: formData.fecha_fin ? formData.fecha_fin + ':00' : null,
             motivo: formData.motivo, solucion: formData.solucion,
             ticket: formData.ticket, mes_reporte: formData.mes_reporte,
             tipo_afectacion: formData.tipo_afectacion,
             origen_afectacion: formData.origen_afectacion,
+            causa_raiz: formData.causa_raiz, accion_correctiva: formData.accion_correctiva, estado: formData.estado,
+            cerrar_glpi: cerrarGlpi,
           }))
         )
       );
-      await bitacoraService.createIncidentesBulk(payloads);
+      const creados = await bitacoraService.createIncidentesBulk(payloads);
+      const publicados = (creados || []).filter(i => i.glpi_sync_estado === 'publicado' || i.glpi_sync_estado === 'publicado_comentario').length;
+      const errores = (creados || []).filter(i => i.glpi_sync_estado === 'error').length;
+      const sinMatch = (creados || []).filter(i => i.glpi_sync_estado === 'sin_match').length;
+      if (errores > 0) toast.warning('Falla guardada, pero GLPI no respondió. Edita y guarda de nuevo para reintentar.');
+      else if (publicados > 0 && cerrarGlpi) toast.success('Falla guardada y caso GLPI cerrado con la solución.');
+      else if (publicados > 0) toast.success('Falla guardada. Documentación publicada como comentario en GLPI.');
+      else if (sinMatch > 0) toast.info('Falla guardada. El ticket no se encontró en GLPI.');
       setSuccessFlash(true);
       setTimeout(() => setSuccessFlash(false), 2400);
-      setFormData(f => ({ ...f, duracion_minutos: '', motivo: '', solucion: '', ticket: '' }));
+      setFormData(f => ({ ...f, duracion_minutos: '', motivo: '', solucion: '', ticket: '', causa_raiz: '', accion_correctiva: '', estado: 'abierto' }));
       setProductSearch('');
       setCurrentPage(1);
       fetchData();
-    } catch { alert('Error al registrar incidencia.'); }
+    } catch (err) { toast.error(err.response?.data?.detail || 'Error al registrar incidencia.'); }
     finally { setSubmitting(false); }
   };
 
@@ -331,28 +404,34 @@ const Bitacora = () => {
   const handleUpdate = async (e) => {
     e.preventDefault();
     try {
-      await bitacoraService.updateIncidente(editingIncidente.id, {
+      const resp = await bitacoraService.updateIncidente(editingIncidente.id, {
         empresa_id:       editFormData.empresa_id    ? parseInt(editFormData.empresa_id)    : null,
         aplicacion_id:    editFormData.aplicacion_id ? parseInt(editFormData.aplicacion_id) : null,
         categoria_id:     editFormData.categoria_id  ? parseInt(editFormData.categoria_id)  : null,
         producto_id:      editFormData.producto_id   ? parseInt(editFormData.producto_id)   : null,
-        fecha_inicio:     editFormData.fecha_inicio  ? new Date(editFormData.fecha_inicio).toISOString() : null,
-        fecha_fin:        editFormData.fecha_fin     ? new Date(editFormData.fecha_fin).toISOString() : null,
+        fecha_inicio:     editFormData.fecha_inicio  ? editFormData.fecha_inicio + ':00' : null,
+        fecha_fin:        editFormData.fecha_fin     ? editFormData.fecha_fin + ':00' : null,
         duracion_minutos: parseFloat(editFormData.duracion_minutos),
         motivo: editFormData.motivo, solucion: editFormData.solucion, ticket: editFormData.ticket,
         tipo_afectacion: editFormData.tipo_afectacion,
         origen_afectacion: editFormData.origen_afectacion,
+        causa_raiz: editFormData.causa_raiz, accion_correctiva: editFormData.accion_correctiva, estado: editFormData.estado,
+        cerrar_glpi: editCerrarGlpi,
       });
+      if (resp?.glpi_sync_estado === 'publicado') toast.success(`Falla guardada y caso GLPI ${resp.ticket} cerrado con la solución.`);
+      else if (resp?.glpi_sync_estado === 'publicado_comentario') toast.info(`Falla guardada. Documentación publicada como comentario en el caso GLPI ${resp.ticket}.`);
+      else if (resp?.glpi_sync_estado === 'error') toast.warning('Falla guardada, pero GLPI no respondió. Guarda de nuevo para reintentar.');
+      else if (resp?.glpi_sync_estado === 'sin_match') toast.info(`Falla guardada. El ticket ${resp.ticket} no se encontró en GLPI.`);
       setEditingIncidente(null);
       fetchData();
-    } catch { alert('Error al actualizar.'); }
+    } catch (err) { toast.error(err.response?.data?.detail || 'Error al actualizar.'); }
   };
 
   /* ── Delete ────────────────────────────────────────────────────────────── */
   const handleDelete = async (id) => {
     if (!window.confirm('¿Eliminar este incidente? Esta acción no se puede deshacer.')) return;
     try { await bitacoraService.deleteIncidente(id); fetchData(); }
-    catch { alert('Error al eliminar.'); }
+    catch (err) { toast.error(err.response?.data?.detail || 'Error al eliminar.'); }
   };
 
   /* ── Helpers ───────────────────────────────────────────────────────────── */
@@ -461,9 +540,6 @@ const Bitacora = () => {
 
   /* ── Paginación ────────────────────────────────────────────────────────── */
   const filteredIncidentes = incidentes.filter(inc => {
-    if (filterEmpresa && inc.empresa_id !== parseInt(filterEmpresa)) return false;
-    if (filterAplicacion && inc.aplicacion_id !== parseInt(filterAplicacion)) return false;
-    if (filterProducto && inc.producto_id !== parseInt(filterProducto)) return false;
     if (filterTipo && inc.tipo_afectacion !== filterTipo) return false;
     if (filterOrigen && inc.origen_afectacion !== filterOrigen) return false;
     return true;
@@ -511,6 +587,25 @@ const Bitacora = () => {
 
       <div className="max-w-7xl mx-auto">
 
+        {error && (
+          <div style={{ padding: 20, textAlign: 'center', marginBottom: 20 }}>
+            <AlertCircle size={28} style={{ color: 'var(--red)', marginBottom: 8 }} />
+            <p style={{ fontWeight: 700, color: 'var(--text-1)', marginBottom: 4 }}>Error al cargar</p>
+            <p style={{ fontSize: 13, color: 'var(--text-3)', marginBottom: 12 }}>{error}</p>
+            <button onClick={fetchData} style={{ padding: '8px 20px', background: 'var(--violet)', color: 'white', border: 'none', borderRadius: 'var(--radius-md)', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}>
+              Reintentar
+            </button>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex items-center justify-center py-32">
+            <div className="flex flex-col items-center gap-3">
+              <div className="w-8 h-8 border-2 rounded-full animate-spin" style={{ borderColor: 'var(--border)', borderTopColor: 'var(--violet)' }} />
+              <span className="text-xs font-semibold uppercase tracking-widest" style={{ color: 'var(--text-3)' }}>Cargando...</span>
+            </div>
+          </div>
+        ) : (<>
         {/* ── Encabezado ─────────────────────────────────────────────── */}
         <div className="flex flex-wrap items-start justify-between gap-4 mb-8">
           <div>
@@ -681,6 +776,19 @@ const Bitacora = () => {
                     className="bita-input bita-mono w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm"
                     value={formData.ticket}
                     onChange={e => setFormData(f => ({ ...f, ticket: e.target.value }))} />
+                  {formData.ticket && (formData.causa_raiz || formData.solucion || formData.accion_correctiva) && (
+                    <label className="flex items-center gap-1.5 text-[10px] text-emerald-600 font-semibold mt-1 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={cerrarGlpi}
+                        onChange={e => setCerrarGlpi(e.target.checked)}
+                        className="accent-emerald-600 w-3 h-3 cursor-pointer"
+                      />
+                      {cerrarGlpi
+                        ? <><CheckCircle2 size={11} /> Al guardar, el caso GLPI se cerrará publicando la documentación como solución.</>
+                        : <><CheckCircle2 size={11} /> Al guardar, la documentación se publicará solo como comentario en el ticket GLPI.</>}
+                    </label>
+                  )}
                 </div>
 
                 {/* Tipo de Afectación */}
@@ -710,6 +818,42 @@ const Bitacora = () => {
                   >
                     <option value="Aliado / Tercero">Aliado / Tercero</option>
                     <option value="Interna">Interna</option>
+                  </select>
+                </div>
+
+                {/* RCA */}
+                <div>
+                  <label className="block text-[10px] font-extrabold text-gray-500 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
+                    Causa Raíz
+                  </label>
+                  <textarea rows={2} placeholder="Ej: Fallo en balanceador Nginx..."
+                    className="bita-input w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm resize-none"
+                    value={formData.causa_raiz}
+                    onChange={e => setFormData(f => ({ ...f, causa_raiz: e.target.value }))} />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-extrabold text-gray-500 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
+                    Acción Correctiva
+                  </label>
+                  <textarea rows={2} placeholder="Ej: Se reinició el servicio..."
+                    className="bita-input w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm resize-none"
+                    value={formData.accion_correctiva}
+                    onChange={e => setFormData(f => ({ ...f, accion_correctiva: e.target.value }))} />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-extrabold text-gray-500 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
+                    Estado *
+                  </label>
+                  <select
+                    className="bita-input w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm"
+                    value={formData.estado}
+                    onChange={e => setFormData(f => ({ ...f, estado: e.target.value }))}
+                  >
+                    <option value="abierto">Abierto</option>
+                    <option value="en_proceso">En Proceso</option>
+                    <option value="resuelto">Resuelto</option>
                   </select>
                 </div>
 
@@ -745,14 +889,15 @@ const Bitacora = () => {
                   <p className="text-xs text-gray-400 mt-0.5">Ordenado por fecha, más reciente primero</p>
                 </div>
                 <div className="flex items-center gap-3">
-                  {(filterEmpresa || filterAplicacion || filterProducto || filterTipo || filterOrigen) && (
+                  <button onClick={() => bitacoraService.exportIncidentes()} className="bita-btn-primary text-xs flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white border-none cursor-pointer hover:opacity-90 transition">
+                    <Download size={13} /> Excel
+                  </button>
+                  {(filterEmpresa || filterAplicacion || filterProducto || filterTipo || filterOrigen || filterFechaDesde || filterFechaHasta) && (
                     <button
                       onClick={() => {
-                        setFilterEmpresa('');
-                        setFilterAplicacion('');
-                        setFilterProducto('');
-                        setFilterTipo('');
-                        setFilterOrigen('');
+                        setFilterEmpresa(''); setFilterAplicacion(''); setFilterProducto('');
+                        setFilterTipo(''); setFilterOrigen('');
+                        setFilterFechaDesde(''); setFilterFechaHasta('');
                       }}
                       className="text-xs text-violet-600 hover:text-violet-800 font-semibold underline underline-offset-2 bg-transparent border-none cursor-pointer"
                     >
@@ -766,68 +911,61 @@ const Bitacora = () => {
               </div>
 
               {/* Filtros */}
-              <div className="px-6 py-4 bg-violet-50/20 border-b border-violet-100/40 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-                {/* Filtro Empresa */}
+              <div className="px-6 py-4 bg-violet-50/20 border-b border-violet-100/40 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-7 gap-2.5">
+                {/* Fecha Desde */}
                 <div>
-                  <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Empresa / Red</label>
-                  <select
-                    className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
-                    value={filterEmpresa}
-                    onChange={e => setFilterEmpresa(e.target.value)}
-                  >
-                    <option value="">Todos</option>
+                  <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Desde</label>
+                  <input type="date" className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
+                    value={filterFechaDesde} onChange={e => setFilterFechaDesde(e.target.value)} />
+                </div>
+                {/* Fecha Hasta */}
+                <div>
+                  <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Hasta</label>
+                  <input type="date" className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
+                    value={filterFechaHasta} onChange={e => setFilterFechaHasta(e.target.value)} />
+                </div>
+                {/* Empresa */}
+                <div>
+                  <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Empresa</label>
+                  <select className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
+                    value={filterEmpresa} onChange={e => setFilterEmpresa(e.target.value)}>
+                    <option value="">Todas</option>
                     {empresas.map(e => <option key={e.id} value={e.id}>{e.nombre}</option>)}
                   </select>
                 </div>
-
-                {/* Filtro Aplicación */}
+                {/* Aplicación */}
                 <div>
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Aplicación</label>
-                  <select
-                    className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
-                    value={filterAplicacion}
-                    onChange={e => setFilterAplicacion(e.target.value)}
-                  >
+                  <select className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
+                    value={filterAplicacion} onChange={e => setFilterAplicacion(e.target.value)}>
                     <option value="">Todas</option>
                     {aplicaciones.map(a => <option key={a.id} value={a.id}>{a.nombre}</option>)}
                   </select>
                 </div>
-
-                {/* Filtro Producto */}
+                {/* Producto */}
                 <div>
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Producto</label>
-                  <select
-                    className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
-                    value={filterProducto}
-                    onChange={e => setFilterProducto(e.target.value)}
-                  >
+                  <select className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
+                    value={filterProducto} onChange={e => setFilterProducto(e.target.value)}>
                     <option value="">Todos</option>
                     {productos.map(p => <option key={p.id} value={p.id}>{p.nombre}</option>)}
                   </select>
                 </div>
-
-                {/* Filtro Tipo Afectación */}
+                {/* Tipo Afectación */}
                 <div>
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Afectación</label>
-                  <select
-                    className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
-                    value={filterTipo}
-                    onChange={e => setFilterTipo(e.target.value)}
-                  >
-                    <option value="">Todos</option>
+                  <select className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
+                    value={filterTipo} onChange={e => setFilterTipo(e.target.value)}>
+                    <option value="">Todas</option>
                     <option value="Caída Total">Caída Total</option>
                     <option value="Intermitencia">Intermitencia</option>
                   </select>
                 </div>
-
-                {/* Filtro Origen Afectación */}
+                {/* Origen */}
                 <div>
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Origen</label>
-                  <select
-                    className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
-                    value={filterOrigen}
-                    onChange={e => setFilterOrigen(e.target.value)}
-                  >
+                  <select className="bita-input w-full px-2 py-1.5 rounded-lg border border-gray-200 text-xs bg-white"
+                    value={filterOrigen} onChange={e => setFilterOrigen(e.target.value)}>
                     <option value="">Todos</option>
                     <option value="Aliado / Tercero">Aliado / Tercero</option>
                     <option value="Interna">Interna</option>
@@ -878,8 +1016,17 @@ const Bitacora = () => {
                                   </p>
                                 )}
                                 {inc.ticket && (
-                                  <div className="mt-1.5">
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
                                     <span className="bita-ticket"><Hash size={9} />{inc.ticket}</span>
+                                    {inc.glpi_sync_at ? (
+                                      <span className="bita-glpi-ok" title={`Documentación comentada en GLPI: ${new Date(inc.glpi_sync_at).toLocaleString('es-ES')}`}>
+                                        <CheckCircle2 size={9} />GLPI
+                                      </span>
+                                    ) : ((inc.causa_raiz || inc.solucion || inc.accion_correctiva) ? (
+                                      <span className="bita-glpi-pending" title="Documentación pendiente de publicar en GLPI (se reintenta al guardar)">
+                                        <AlertCircle size={9} />GLPI
+                                      </span>
+                                    ) : null)}
                                   </div>
                                 )}
                               </td>
@@ -904,6 +1051,15 @@ const Bitacora = () => {
                                         : 'bg-purple-50 text-purple-600 border border-purple-100'
                                     }`}>
                                       {inc.origen_afectacion}
+                                    </span>
+                                  )}
+                                  {inc.estado && (
+                                    <span className={`bita-badge text-[9px] ${
+                                      inc.estado === 'abierto' ? 'bg-red-50 text-red-600 border border-red-100' :
+                                      inc.estado === 'en_proceso' ? 'bg-amber-50 text-amber-600 border border-amber-100' :
+                                      'bg-emerald-50 text-emerald-600 border border-emerald-100'
+                                    }`}>
+                                      {inc.estado === 'abierto' ? 'Abierto' : inc.estado === 'en_proceso' ? 'En Proceso' : 'Resuelto'}
                                     </span>
                                   )}
                                 </div>
@@ -947,15 +1103,17 @@ const Bitacora = () => {
                                     <button
                                       onClick={() => {
                                         setEditingIncidente(inc);
+                                        setEditCerrarGlpi(true);
                                         setEditFormData({
                                           empresa_id: inc.empresa_id || '', aplicacion_id: inc.aplicacion_id || '',
                                           categoria_id: inc.categoria_id || '', producto_id: inc.producto_id || '',
-                                          fecha_inicio: inc.fecha_inicio ? new Date(new Date(inc.fecha_inicio).getTime() - new Date(inc.fecha_inicio).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '',
-                                          fecha_fin: inc.fecha_fin ? new Date(new Date(inc.fecha_fin).getTime() - new Date(inc.fecha_fin).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '',
+                                           fecha_inicio: inc.fecha_inicio ? inc.fecha_inicio.slice(0, 16) : '',
+                                           fecha_fin: inc.fecha_fin ? inc.fecha_fin.slice(0, 16) : '',
                                           duracion_minutos: inc.duracion_minutos,
-                                          motivo: inc.motivo || '', solucion: inc.solucion || '', ticket: inc.ticket || '',
-                                          tipo_afectacion: inc.tipo_afectacion || 'Caída Total',
-                                          origen_afectacion: inc.origen_afectacion || 'Aliado / Tercero'
+                                           motivo: inc.motivo || '', solucion: inc.solucion || '', ticket: inc.ticket || '',
+                                           tipo_afectacion: inc.tipo_afectacion || 'Caída Total',
+                                           origen_afectacion: inc.origen_afectacion || 'Aliado / Tercero',
+                                           causa_raiz: inc.causa_raiz || '', accion_correctiva: inc.accion_correctiva || '', estado: inc.estado || 'abierto'
                                         });
                                       }}
                                       className="p-2 rounded-lg bg-blue-50 text-blue-600 border border-blue-100 hover:bg-blue-100 transition-colors"
@@ -1008,6 +1166,7 @@ const Bitacora = () => {
             </div>
           </section>
         </div>
+      </>)}
       </div>
 
       {/* ══════════════════════════════════════════════════════════════════════
@@ -1098,6 +1257,19 @@ const Bitacora = () => {
                     className="bita-input bita-mono w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm"
                     value={editFormData.ticket}
                     onChange={e => setEditFormData(f => ({ ...f, ticket: e.target.value }))} />
+                  {editFormData.ticket && (editFormData.causa_raiz || editFormData.solucion || editFormData.accion_correctiva) && (
+                    <label className="flex items-center gap-1.5 text-[10px] text-emerald-600 font-semibold mt-1 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={editCerrarGlpi}
+                        onChange={e => setEditCerrarGlpi(e.target.checked)}
+                        className="accent-emerald-600 w-3 h-3 cursor-pointer"
+                      />
+                      {editCerrarGlpi
+                        ? <><CheckCircle2 size={11} /> Al guardar, el caso GLPI se cerrará publicando la documentación como solución.</>
+                        : <><CheckCircle2 size={11} /> Al guardar, la documentación se publicará solo como comentario en el ticket GLPI.</>}
+                    </label>
+                  )}
                 </div>
 
                 <div>
@@ -1177,7 +1349,74 @@ const Bitacora = () => {
                     value={editFormData.solucion}
                     onChange={e => setEditFormData(f => ({ ...f, solucion: e.target.value }))} />
                 </div>
+
+                <div className="md:col-span-2">
+                  <label className="block text-[10px] font-extrabold text-gray-500 uppercase tracking-widest mb-1.5">Causa Raíz</label>
+                  <textarea rows={2}
+                    className="bita-input w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm resize-none"
+                    value={editFormData.causa_raiz}
+                    onChange={e => setEditFormData(f => ({ ...f, causa_raiz: e.target.value }))} />
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="block text-[10px] font-extrabold text-gray-500 uppercase tracking-widest mb-1.5">Acción Correctiva</label>
+                  <textarea rows={2}
+                    className="bita-input w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm resize-none"
+                    value={editFormData.accion_correctiva}
+                    onChange={e => setEditFormData(f => ({ ...f, accion_correctiva: e.target.value }))} />
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="block text-[10px] font-extrabold text-gray-500 uppercase tracking-widest mb-1.5">Estado</label>
+                  <select
+                    className="bita-input w-full px-3 py-2.5 rounded-xl border border-gray-200 text-sm"
+                    value={editFormData.estado}
+                    onChange={e => setEditFormData(f => ({ ...f, estado: e.target.value }))}
+                  >
+                    <option value="abierto">Abierto</option>
+                    <option value="en_proceso">En Proceso</option>
+                    <option value="resuelto">Resuelto</option>
+                  </select>
+                </div>
               </form>
+
+              {/* Adjuntos */}
+              <div className="mt-4 pt-4 border-t border-violet-100/40">
+                <label className="block text-[10px] font-extrabold text-gray-500 uppercase tracking-widest mb-2">Archivos adjuntos</label>
+                {adjuntos.length > 0 && (
+                  <div className="flex flex-wrap gap-2 mb-3">
+                    {adjuntos.map(adj => (
+                      <div key={adj.id} className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-violet-50 border border-violet-100 text-xs">
+                        <span className="text-gray-700 font-medium truncate max-w-[120px]">{adj.filename}</span>
+                        <button onClick={async () => {
+                          try {
+                            await bitacoraService.eliminarAdjunto(adj.id);
+                            setAdjuntos(prev => prev.filter(a => a.id !== adj.id));
+                            toast.success('Archivo eliminado');
+                          } catch (err) { toast.error(err.response?.data?.detail || 'Error al eliminar'); }
+                        }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#ef4444', padding: 2 }}>
+                          <X size={12} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-dashed border-gray-300 text-xs font-semibold text-gray-500 cursor-pointer hover:border-violet-400 hover:text-violet-600 transition-colors">
+                  <input type="file" className="hidden" disabled={subiendoAdjunto}
+                    onChange={async e => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setSubiendoAdjunto(true);
+                      try {
+                        const adj = await bitacoraService.subirAdjunto(editingIncidente.id, file);
+                        setAdjuntos(prev => [...prev, adj]);
+                        toast.success('Archivo subido');
+                      } catch { toast.error('Error al subir archivo'); }
+                      finally { setSubiendoAdjunto(false); e.target.value = ''; }
+                    }} />
+                  {subiendoAdjunto ? 'Subiendo...' : '+ Adjuntar archivo'}
+                </label>
+              </div>
             </div>
 
             {/* Footer */}

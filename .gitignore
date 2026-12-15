@@ -11,6 +11,8 @@ backend/__pycache__/
 *$py.class
 *.so
 bitacora.db
+/postgres_data/
+/backup.sql
 
 # Node.js y Frontend
 frontend/node_modules/
@@ -25,3 +27,6 @@ yarn-error.log*
 .idea/
 .DS_Store
 *.log
+
+# BDs de prueba locales
+test_*.db

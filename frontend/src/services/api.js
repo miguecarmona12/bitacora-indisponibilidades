@@ -21,19 +21,20 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-// Interceptor para manejar respuestas con error (como 401 Unauthorized)
+// Interceptor para manejar respuestas con error
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response && error.response.status === 401) {
-      // Si el token es inválido o expiró, cerramos sesión localmente y redirigimos a login
-      if (!window.location.pathname.includes('/login')) {
-        localStorage.removeItem('token');
-        localStorage.removeItem('rol');
-        localStorage.removeItem('username');
-        localStorage.removeItem('empresa_id');
-        localStorage.removeItem('must_change_password');
-        window.location.href = '/login';
+    if (error.response) {
+      if (error.response.status === 401) {
+        if (!window.location.pathname.includes('/login')) {
+          localStorage.removeItem('token');
+          localStorage.removeItem('rol');
+          localStorage.removeItem('username');
+          localStorage.removeItem('empresa_id');
+          localStorage.removeItem('must_change_password');
+          window.location.href = '/login';
+        }
       }
     }
     return Promise.reject(error);
@@ -131,8 +132,12 @@ export const bitacoraService = {
   },
 
   // Aplicaciones
-  getAplicaciones: async () => {
-    const response = await api.get('/aplicaciones');
+  getAplicaciones: async (empresa_id) => {
+    const params = {};
+    if (empresa_id) {
+      params.empresa_id = empresa_id;
+    }
+    const response = await api.get('/aplicaciones', { params });
     return response.data;
   },
   createAplicacion: async (data) => {
@@ -173,9 +178,15 @@ export const bitacoraService = {
   },
 
   // Incidentes (Bitácora)
-  getIncidentes: async (mes = null) => {
-    const url = mes ? `/incidentes?mes=${encodeURIComponent(mes)}` : '/incidentes';
-    const response = await api.get(url);
+  getIncidentes: async (filtros = {}) => {
+    const params = new URLSearchParams();
+    if (filtros.fecha_desde) params.append('fecha_desde', filtros.fecha_desde);
+    if (filtros.fecha_hasta) params.append('fecha_hasta', filtros.fecha_hasta);
+    if (filtros.empresa_id) params.append('empresa_id', filtros.empresa_id);
+    if (filtros.aplicacion_id) params.append('aplicacion_id', filtros.aplicacion_id);
+    if (filtros.producto_id) params.append('producto_id', filtros.producto_id);
+    const qs = params.toString();
+    const response = await api.get(`/incidentes${qs ? `?${qs}` : ''}`);
     return response.data;
   },
   createIncidente: async (data) => {
@@ -194,7 +205,62 @@ export const bitacoraService = {
     const response = await api.delete(`/incidentes/${id}`);
     return response.data;
   },
+  exportIncidentes: async () => {
+    const response = await api.get('/incidentes/exportar', { responseType: 'blob' });
+    const url = window.URL.createObjectURL(new Blob([response.data]));
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', 'incidentes.xlsx');
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.URL.revokeObjectURL(url);
+  },
   
+  // Feature Flags
+  getFeatureFlags: async () => {
+    const response = await api.get('/feature-flags');
+    return response.data;
+  },
+  updateFeatureFlag: async (flag, activo) => {
+    const response = await api.put(`/feature-flags/${flag}`, { activo });
+    return response.data;
+  },
+
+  // Configuración del sistema (solo admin)
+  getConfig: async () => {
+    const response = await api.get('/configuracion');
+    return response.data;
+  },
+  updateConfig: async (valores) => {
+    const response = await api.put('/configuracion', { valores });
+    return response.data;
+  },
+  probarConfig: async (objetivo, valores) => {
+    const response = await api.post('/configuracion/probar', { objetivo, valores });
+    return response.data;
+  },
+
+  // Adjuntos
+  getAdjuntos: async (incidenteId) => {
+    const response = await api.get(`/incidentes/${incidenteId}/adjuntos`);
+    return response.data;
+  },
+  subirAdjunto: async (incidenteId, file) => {
+    const form = new FormData();
+    form.append('file', file);
+    const response = await api.post(`/incidentes/${incidenteId}/adjuntos`, form);
+    return response.data;
+  },
+  eliminarAdjunto: async (adjuntoId) => {
+    const response = await api.delete(`/adjuntos/${adjuntoId}`);
+    return response.data;
+  },
+  descargarAdjunto: async (adjuntoId) => {
+    const response = await api.get(`/adjuntos/${adjuntoId}/descargar`, { responseType: 'blob' });
+    return response.data;
+  },
+
   // AI Agent services
   enviarChatIA: async (messages) => {
     const response = await api.post('/api/ai/chat', { messages });
@@ -206,6 +272,38 @@ export const bitacoraService = {
   },
   registrarConIA: async (datosIncidente) => {
     const response = await api.post('/api/ai/registrar', datosIncidente);
+    return response.data;
+  },
+
+};
+
+export const notificacionService = {
+  getNotificaciones: async () => {
+    const response = await api.get('/notificaciones');
+    return response.data;
+  },
+  getNoLeidas: async () => {
+    const response = await api.get('/notificaciones/no-leidas');
+    return response.data;
+  },
+  marcarLeida: async (id) => {
+    const response = await api.put(`/notificaciones/${id}/leer`);
+    return response.data;
+  },
+  marcarTodasLeidas: async () => {
+    const response = await api.put('/notificaciones/leer-todas');
+    return response.data;
+  },
+  limpiarLeidas: async () => {
+    const response = await api.delete('/notificaciones/leidas');
+    return response.data;
+  },
+  getPreferencias: async () => {
+    const response = await api.get('/notificaciones/preferencias');
+    return response.data;
+  },
+  updatePreferencia: async (tipo, activa) => {
+    const response = await api.put('/notificaciones/preferencias', { tipo, activa });
     return response.data;
   },
 };

@@ -9,10 +9,11 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: bitacora
+      TZ: America/Bogota
     ports:
       - "5432:5432"
     volumes:
-      - /opt/bitacora/postgres_data:/var/lib/postgresql/data
+      - ./postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d bitacora"]
       interval: 10s
@@ -26,15 +27,32 @@ services:
     container_name: fastapi_backend
     restart: always
     depends_on:
-      db:
-        condition: service_healthy
+      - db
     ports:
       - "8000:8000"
     environment:
+      TZ: America/Bogota
       DATABASE_URL: postgresql://postgres:postgres@db:5432/bitacora
       RESET_ADMIN_PASSWORD: ${RESET_ADMIN_PASSWORD:-false}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      AI_API_KEY: ${AI_API_KEY}
+      AI_BASE_URL: ${AI_BASE_URL}
+      AI_MODEL: ${AI_MODEL:-gemini-2.5-flash}
+      AI_MAX_TOKENS: ${AI_MAX_TOKENS:-4000}
       FRONTEND_URL: https://bita.ux.local,http://localhost:5173
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER}
+      SMTP_PASS: ${SMTP_PASS}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@bitacora.local}
+      GLPI_BASE_URL: ${GLPI_BASE_URL}
+      GLPI_CLIENT_ID: ${GLPI_CLIENT_ID}
+      GLPI_CLIENT_SECRET: ${GLPI_CLIENT_SECRET}
+      GLPI_USERNAME: ${GLPI_USERNAME}
+      GLPI_PASSWORD: ${GLPI_PASSWORD}
+      GLPI_PROFILE_ID: ${GLPI_PROFILE_ID}
     volumes:
       - ./backend:/app
     networks:
@@ -47,7 +65,7 @@ services:
     build:
       context: ./frontend
       args:
-        VITE_API_URL: https://bita-backend.ux.local
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     container_name: react_frontend
     restart: always
     depends_on:
@@ -55,8 +73,9 @@ services:
     ports:
       - "5173:5173"
     environment:
+      TZ: America/Bogota
       # Allow overriding at deploy time by setting the VITE_API_URL env var
-      VITE_API_URL: ${VITE_API_URL:-https://bita-backend.ux.local}
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     networks:
       - bitacora_network
 

@@ -1,5 +1,6 @@
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, FileResponse
 from sqlalchemy.orm import Session
 from database import engine, get_db, SessionLocal
 import models
@@ -11,13 +12,27 @@ from datetime import timedelta, datetime
 from sqlalchemy import text
 import re
 import os
-import logging
+import sys
+import io
+import smtplib
+from email.mime.text import MIMEText
+from pathlib import Path
+from loguru import logger
 import json
+from openpyxl import Workbook
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+import urllib.parse
+import urllib.request
+from urllib.error import HTTPError, URLError
 import google.generativeai as genai
+import asyncio
+import glpi_service
 
-# Configure logging
-logging.basicConfig(level=logging.DEBUG)
-logger = logging.getLogger(__name__)
+logger.remove()
+logger.add(sys.stdout, level="INFO", colorize=True)
+logger.add("logs/bitacora.log", rotation="10 MB", retention="30 days", level="DEBUG", encoding="utf-8", enqueue=True)
 
 # ==============================
 # CREAR TABLAS
@@ -41,7 +56,7 @@ try:
         """))
         conn.commit()
 except Exception as e:
-    print("Migration check:", e)
+    logger.warning(f"Migration check: {e}")
 
 try:
     with engine.begin() as conn:
@@ -75,6 +90,142 @@ try:
 except Exception:
     pass
 
+try:
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS feature_flags (
+                id SERIAL PRIMARY KEY,
+                flag VARCHAR(100) UNIQUE NOT NULL,
+                activo BOOLEAN DEFAULT FALSE
+            )
+        """))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE incidentes ADD COLUMN causa_raiz TEXT"))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE incidentes ADD COLUMN accion_correctiva TEXT"))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE incidentes ADD COLUMN glpi_sync_at TIMESTAMP"))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS configuracion (
+                clave VARCHAR(100) PRIMARY KEY,
+                valor TEXT,
+                actualizado_en TIMESTAMP,
+                actualizado_por INTEGER
+            )
+        """))
+except Exception:
+    pass
+
+# Migración: si existía la tabla configuracion_glpi (panel anterior), pasar sus datos a claves GLPI_*
+try:
+    with engine.begin() as conn:
+        try:
+            filas = conn.execute(text(
+                "SELECT base_url, client_id, client_secret, username, password, profile_id, activo FROM configuracion_glpi LIMIT 1"
+            )).fetchone()
+        except Exception:
+            filas = None  # la tabla no existe: nada que migrar
+        if filas:
+            mapeo = {
+                "GLPI_BASE_URL": filas[0], "GLPI_CLIENT_ID": filas[1], "GLPI_CLIENT_SECRET": filas[2],
+                "GLPI_USERNAME": filas[3], "GLPI_PASSWORD": filas[4], "GLPI_PROFILE_ID": filas[5],
+                "GLPI_ACTIVO": "true" if filas[6] else "false",
+            }
+            for clave, valor in mapeo.items():
+                if valor is None:
+                    continue
+                conn.execute(text(
+                    "INSERT INTO configuracion (clave, valor) VALUES (:clave, :valor) ON CONFLICT (clave) DO NOTHING"
+                ), {"clave": clave, "valor": str(valor)})
+        conn.execute(text("DROP TABLE IF EXISTS configuracion_glpi"))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE incidentes ADD COLUMN estado VARCHAR(20) DEFAULT 'abierto'"))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS notificaciones (
+                id SERIAL PRIMARY KEY,
+                usuario_id INTEGER REFERENCES usuarios(id),
+                tipo VARCHAR(50) NOT NULL,
+                titulo VARCHAR(255) NOT NULL,
+                mensaje TEXT,
+                leida BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        """))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS preferencias_notificacion (
+                id SERIAL PRIMARY KEY,
+                usuario_id INTEGER REFERENCES usuarios(id) ON DELETE CASCADE NOT NULL,
+                tipo VARCHAR(50) NOT NULL,
+                activa BOOLEAN DEFAULT TRUE
+            )
+        """))
+except Exception:
+    pass
+
+try:
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS ai_config (
+                id SERIAL PRIMARY KEY,
+                provider VARCHAR(50) NOT NULL DEFAULT 'gemini',
+                model VARCHAR(100),
+                api_key TEXT,
+                base_url TEXT,
+                updated_at TIMESTAMP DEFAULT NOW()
+            )
+        """))
+except Exception:
+    pass
+
+# ==============================
+# WEBSOCKET
+# ==============================
+connected_clients: set[WebSocket] = set()
+event_loop: asyncio.AbstractEventLoop | None = None
+
+async def broadcast(message: dict):
+    for client in connected_clients.copy():
+        try:
+            await client.send_json(message)
+        except Exception:
+            connected_clients.discard(client)
+
+def emit_event(message: dict):
+    if event_loop and not event_loop.is_closed():
+        asyncio.run_coroutine_threadsafe(broadcast(message), event_loop)
+
+
 # ==============================
 # CREAR ADMIN
 # ==============================
@@ -99,26 +250,109 @@ def create_default_admin():
             )
             db.add(nuevo_admin)
             db.commit()
-            print(f"Admin creado con contraseña: {default_password}")
+            logger.info(f"Admin creado con contraseña: {default_password}")
         else:
             # Resetear contraseña si RESET_ADMIN_PASSWORD=true
             if reset_password:
                 admin_user.hashed_password = auth.get_password_hash(default_password)
                 admin_user.must_change_password = False
                 db.commit()
-                print(f"Admin password resetada a: {default_password}")
+                logger.info(f"Admin password resetada a: {default_password}")
             else:
-                print("Admin ya existe")
+                logger.info("Admin ya existe")
 
     except Exception as e:
-        print("Error admin:", e)
+        logger.error(f"Error admin: {e}")
     finally:
         db.close()
+
+
+def get_ai_settings(db: Session = None):
+    def valor(clave: str, default: str = "") -> str:
+        if db is not None:
+            return get_config_valor(db, clave, default)
+        return os.getenv(clave, default)
+    provider = valor("AI_PROVIDER", "gemini").strip().lower()
+    api_key = valor("AI_API_KEY") or os.getenv("GEMINI_API_KEY")
+    base_url = valor("AI_BASE_URL")
+    model = valor("AI_MODEL")
+    return provider, api_key, base_url, model
+
+
+def openai_request(path: str, body: dict, api_key: str, base_url: str):
+    if not base_url:
+        raise RuntimeError("AI_BASE_URL no configurado en el backend")
+    url = urllib.parse.urljoin(base_url if base_url.endswith("/") else base_url + "/", path.lstrip("/"))
+    data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except HTTPError as e:
+        content = e.read().decode("utf-8") if e.fp else ""
+        raise RuntimeError(f"OpenAI request failed {e.code}: {content}")
+    except URLError as e:
+        raise RuntimeError(f"OpenAI request failed: {e.reason}")
+
+
+AI_MAX_TOKENS_DEFAULT = 4000
+AI_MAX_TOKENS_LIMIT = 32768
+
+
+def parse_ai_max_tokens(value: str | None) -> int:
+    if value is None or not value.strip():
+        return AI_MAX_TOKENS_DEFAULT
+    try:
+        max_tokens = int(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError("debe ser un número entero") from e
+    if not 1 <= max_tokens <= AI_MAX_TOKENS_LIMIT:
+        raise ValueError(f"debe estar entre 1 y {AI_MAX_TOKENS_LIMIT}")
+    return max_tokens
+
+
+def get_ai_max_tokens(db: Session = None) -> int:
+    value = get_config_valor(db, "AI_MAX_TOKENS") if db is not None else os.getenv("AI_MAX_TOKENS")
+    try:
+        return parse_ai_max_tokens(value)
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=f"Configuración AI_MAX_TOKENS inválida: {e}") from e
+
+
+def ensure_ai_config(db: Session = None):
+    provider, api_key, base_url, model = get_ai_settings(db)
+    if provider == "gemini":
+        if not api_key:
+            raise HTTPException(status_code=500, detail="GEMINI_API_KEY no configurado en el backend")
+        genai.configure(api_key=api_key)
+        return provider, model or "gemini-2.5-flash", get_ai_max_tokens(db)
+
+    if provider in ["openai", "modelarts", "openai-compatible"]:
+        if not api_key:
+            raise HTTPException(status_code=500, detail="AI_API_KEY no configurado en el backend")
+        if not base_url:
+            raise HTTPException(status_code=500, detail="AI_BASE_URL no configurado en el backend")
+        return provider, model or "gpt-3.5-turbo", get_ai_max_tokens(db)
+
+    raise HTTPException(status_code=500, detail=f"AI_PROVIDER desconocido: {provider}")
+
 
 # ==============================
 # APP
 # ==============================
 app = FastAPI(title="Bitácora API", docs_url=None, redoc_url=None, openapi_url=None)
+
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # ==============================
 # CORS - MUST be first middleware
@@ -144,8 +378,181 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ==============================
+# NOTIFICACIONES HELPER
+# ==============================
+def crear_notificaciones(db: Session, tipo: str, titulo: str, mensaje: str = None):
+    admins = db.query(models.Usuario).filter(models.Usuario.rol == "admin").all()
+    for admin in admins:
+        pref = db.query(models.PreferenciaNotificacion).filter(
+            models.PreferenciaNotificacion.usuario_id == admin.id,
+            models.PreferenciaNotificacion.tipo == tipo
+        ).first()
+        if pref is not None and not pref.activa:
+            continue
+        n = models.Notificacion(usuario_id=admin.id, tipo=tipo, titulo=titulo, mensaje=mensaje)
+        db.add(n)
+    db.flush()
+
+# ==============================
+# CONFIGURACIÓN (panel de ajustes)
+# ==============================
+CATALOGO_CONFIG = [
+    # --- Inteligencia Artificial ---
+    {"clave": "AI_PROVIDER", "categoria": "ia", "label": "Proveedor IA",
+     "descripcion": "gemini, openai, modelarts u openai-compatible", "tipo": "text", "secreto": False},
+    {"clave": "AI_API_KEY", "categoria": "ia", "label": "API Key de IA",
+     "descripcion": "Clave de acceso al proveedor de IA", "tipo": "password", "secreto": True},
+    {"clave": "AI_BASE_URL", "categoria": "ia", "label": "Base URL de IA",
+     "descripcion": "Endpoint OpenAI-compatible (ej: https://api.modelarts-maas.com/openai/v1)", "tipo": "text", "secreto": False},
+    {"clave": "AI_MODEL", "categoria": "ia", "label": "Modelo de IA",
+     "descripcion": "Identificador del modelo (ej: deepseek-v3.2)", "tipo": "text", "secreto": False},
+    {"clave": "AI_MAX_TOKENS", "categoria": "ia", "label": "Tokens máximos por respuesta",
+     "descripcion": "Límite de tokens de salida por respuesta de IA (1–32768). No limita los tokens de entrada ni el consumo acumulado.", "tipo": "number", "min": 1, "max": 32768, "default": str(AI_MAX_TOKENS_DEFAULT), "secreto": False},
+    # --- GLPI ---
+    {"clave": "GLPI_BASE_URL", "categoria": "glpi", "label": "URL de GLPI",
+     "descripcion": "URL base de la instancia de GLPI", "tipo": "text", "secreto": False},
+    {"clave": "GLPI_CLIENT_ID", "categoria": "glpi", "label": "Client ID (OAuth2)",
+     "descripcion": "ID de cliente OAuth2 registrado en GLPI", "tipo": "password", "secreto": True},
+    {"clave": "GLPI_CLIENT_SECRET", "categoria": "glpi", "label": "Client Secret (OAuth2)",
+     "descripcion": "Secreto de cliente OAuth2 registrado en GLPI", "tipo": "password", "secreto": True},
+    {"clave": "GLPI_USERNAME", "categoria": "glpi", "label": "Usuario de GLPI",
+     "descripcion": "Usuario técnico con permisos de seguimientos", "tipo": "text", "secreto": False},
+    {"clave": "GLPI_PASSWORD", "categoria": "glpi", "label": "Contraseña de GLPI",
+     "descripcion": "Contraseña del usuario técnico", "tipo": "password", "secreto": True},
+    {"clave": "GLPI_PROFILE_ID", "categoria": "glpi", "label": "Perfil GLPI",
+     "descripcion": "ID del perfil con permisos de seguimientos (ej: 12)", "tipo": "text", "secreto": False},
+    {"clave": "GLPI_GROUP_ID", "categoria": "glpi", "label": "Grupo de técnicos (ID)",
+     "descripcion": "Se asigna al caso antes de cerrarlo si GLPI exige grupo (opcional). En GLPI: Administración > Grupos", "tipo": "text", "secreto": False},
+    {"clave": "GLPI_ACTIVO", "categoria": "glpi", "label": "Integración activa",
+     "descripcion": "Pausa o reactiva los comentarios en tickets GLPI", "tipo": "boolean", "secreto": False},
+    # --- Email / SMTP ---
+    {"clave": "SMTP_HOST", "categoria": "email", "label": "Servidor SMTP",
+     "descripcion": "Host del servidor de correo", "tipo": "text", "secreto": False},
+    {"clave": "SMTP_PORT", "categoria": "email", "label": "Puerto SMTP",
+     "descripcion": "Puerto del servidor (ej: 587)", "tipo": "number", "secreto": False},
+    {"clave": "SMTP_USER", "categoria": "email", "label": "Usuario SMTP",
+     "descripcion": "Usuario para autenticación (opcional)", "tipo": "text", "secreto": False},
+    {"clave": "SMTP_PASS", "categoria": "email", "label": "Contraseña SMTP",
+     "descripcion": "Contraseña para autenticación", "tipo": "password", "secreto": True},
+    {"clave": "EMAIL_FROM", "categoria": "email", "label": "Remitente",
+     "descripcion": "Correo que aparece como remitente", "tipo": "text", "secreto": False},
+    # --- General ---
+    {"clave": "FRONTEND_URL", "categoria": "general", "label": "URL del frontend",
+     "descripcion": "Origen del frontend para CORS y enlaces en correos (requiere reinicio del backend)", "tipo": "text", "secreto": False},
+]
+CLAVES_CONFIG = {item["clave"]: item for item in CATALOGO_CONFIG}
+
+def _enmascarar(valor: str) -> str:
+    """Enmascara un secreto dejando ver solo los últimos 4 caracteres."""
+    if not valor:
+        return ""
+    return "••••••" + valor[-4:] if len(valor) > 4 else "••••"
+
+def get_config_valor(db: Session, clave: str, default: str = "") -> str:
+    """Devuelve el valor efectivo de una clave de configuración:
+    primero BD (panel de ajustes), luego variables de entorno, luego default."""
+    fila = db.query(models.Configuracion).filter(models.Configuracion.clave == clave).first()
+    if fila and (fila.valor or "").strip():
+        return fila.valor.strip()
+    return os.getenv(clave, default)
+
+def obtener_config_glpi(db: Session):
+    """Devuelve la configuración GLPI (BD > entorno) lista para glpi_service,
+    o None si no está configurada o está pausada desde el panel."""
+    if get_config_valor(db, "GLPI_ACTIVO", "true").lower() in ("false", "0", "no"):
+        return None
+    config = {
+        "base_url": get_config_valor(db, "GLPI_BASE_URL"),
+        "client_id": get_config_valor(db, "GLPI_CLIENT_ID"),
+        "client_secret": get_config_valor(db, "GLPI_CLIENT_SECRET"),
+        "username": get_config_valor(db, "GLPI_USERNAME"),
+        "password": get_config_valor(db, "GLPI_PASSWORD"),
+        "profile_id": get_config_valor(db, "GLPI_PROFILE_ID"),
+    }
+    return config if glpi_service.config_valida(config) else None
+
+# ==============================
+# SINCRONIZACIÓN GLPI
+# ==============================
+CAMPOS_DOCUMENTACION_GLPI = ("causa_raiz", "solucion", "accion_correctiva")
+
+def intentar_sincronizacion_glpi(db: Session, incidente: models.Incidente, valores_anteriores: dict = None, cerrar: bool = True):
+    """Publica la documentación del incidente en el ticket GLPI y cierra el caso.
+
+    Se dispara cuando el incidente tiene ticket GLPI y al menos uno de los campos
+    de documentación (Causa Raíz, Solución Aplicada o Acción Correctiva) con contenido.
+    Nunca lanza excepciones ni impide el guardado: devuelve (estado, detalle).
+
+    Con cerrar=False solo publica la documentación como comentario (followup),
+    sin cerrar el caso en GLPI.
+
+    Estados:
+      - "desactivado": GLPI no configurado, sin ticket o sin documentación (no aplica)
+      - "publicado":   solución publicada y caso cerrado en GLPI
+      - "publicado_comentario": la documentación quedó registrada como comentario
+                      (por elección del usuario o porque el caso ya estaba cerrado)
+      - "sin_match":   el ticket no existe en GLPI (se guarda igual)
+      - "error":       GLPI configurado pero falló el envío (reintento al guardar de nuevo)
+
+    En updates solo reenvía si alguno de esos campos o el ticket cambiaron,
+    o si el incidente aún no se ha sincronizado (reintento).
+    """
+    config = obtener_config_glpi(db)
+    if config is None:
+        return "desactivado", "Integración GLPI no configurada"
+    if not (incidente.ticket or "").strip():
+        return "desactivado", "Incidente sin ticket GLPI"
+    if not any((getattr(incidente, campo) or "").strip() for campo in CAMPOS_DOCUMENTACION_GLPI):
+        return "desactivado", "Incidente sin documentación (causa raíz, solución o acción correctiva)"
+
+    if valores_anteriores is not None:
+        doc_cambio = any(
+            (valores_anteriores.get(campo) or "") != (getattr(incidente, campo) or "")
+            for campo in CAMPOS_DOCUMENTACION_GLPI
+        )
+        ticket_cambio = (valores_anteriores.get("ticket") or "") != (incidente.ticket or "")
+        ya_sincronizado = incidente.glpi_sync_at is not None
+        if not (doc_cambio or ticket_cambio or not ya_sincronizado):
+            return "publicado", "Sin cambios que sincronizar"
+
+    def _marcar_sincronizado():
+        incidente.glpi_sync_at = datetime.now()
+        db.commit()
+        db.refresh(incidente)
+
+    try:
+        contenido = glpi_service.construir_contenido_followup(incidente)
+    except Exception as e:
+        logger.warning(f"GLPI: falló la sincronización del incidente #{incidente.id}: {e}")
+        return "error", str(e)
+
+    try:
+        group_id = get_config_valor(db, "GLPI_GROUP_ID")
+        if not cerrar:
+            glpi_service.crear_followup(config, incidente.ticket, contenido)
+            _marcar_sincronizado()
+            detalle = "Documentación publicada como comentario en GLPI"
+            logger.info(f"GLPI: {detalle} (ticket '{incidente.ticket}', incidente #{incidente.id})")
+            return "publicado_comentario", detalle
+        estado, detalle = glpi_service.cerrar_caso_con_solucion(config, incidente.ticket, contenido, group_id=group_id)
+        _marcar_sincronizado()
+        logger.info(f"GLPI: {detalle} (ticket '{incidente.ticket}', incidente #{incidente.id})")
+        return estado, detalle
+    except glpi_service.GlpiError as e:
+        if e.codigo_http == 404:
+            logger.info(f"GLPI: el ticket '{incidente.ticket}' no existe (incidente #{incidente.id}); se guarda sin comentario")
+            return "sin_match", f"El ticket {incidente.ticket} no existe en GLPI"
+        logger.warning(f"GLPI: falló la sincronización del incidente #{incidente.id}: {e}")
+        return "error", str(e)
+    except Exception as e:
+        logger.warning(f"GLPI: falló la sincronización del incidente #{incidente.id}: {e}")
+        return "error", str(e)
+
 @app.on_event("startup")
-def startup_event():
+async def startup_event():
+    global event_loop
+    event_loop = asyncio.get_event_loop()
     create_default_admin()
 
 # ==============================
@@ -155,11 +562,240 @@ def startup_event():
 def root():
     return {"ok": True}
 
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    connected_clients.add(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        connected_clients.discard(websocket)
+
+
+@app.get("/health")
+def health(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "healthy", "database": "connected"}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Database error: {e}")
+
+# ==============================
+# FEATURE FLAGS
+# ==============================
+@app.get("/feature-flags", response_model=List[schemas.FeatureFlagResponse])
+def get_feature_flags(db: Session = Depends(get_db)):
+    flags = db.query(models.FeatureFlag).all()
+    if not flags:
+        defaults = [
+            models.FeatureFlag(flag="chat_ia", activo=True),
+            models.FeatureFlag(flag="onboarding", activo=True),
+        ]
+        for f in defaults: db.add(f)
+        db.commit()
+        flags = defaults
+    else:
+        existing = {f.flag for f in flags}
+        required = {"chat_ia", "onboarding"}
+        missing = required - existing
+        if missing:
+            for flag in missing:
+                db.add(models.FeatureFlag(flag=flag, activo=False))
+            db.commit()
+            flags = db.query(models.FeatureFlag).all()
+    return flags
+
+@app.put("/feature-flags/{flag}", response_model=schemas.FeatureFlagResponse)
+def update_feature_flag(flag: str, body: schemas.FeatureFlagUpdate, db: Session = Depends(get_db), usuario: models.Usuario = Depends(auth.get_current_user)):
+    if usuario.rol != "admin":
+        raise HTTPException(status_code=403, detail="Solo administradores")
+    f = db.query(models.FeatureFlag).filter(models.FeatureFlag.flag == flag).first()
+    if not f:
+        raise HTTPException(status_code=404, detail="Flag no encontrada")
+    f.activo = body.activo
+    db.commit()
+    db.refresh(f)
+    return f
+
+# ==============================
+# CONFIGURACIÓN (SOLO ADMIN)
+# ==============================
+@app.get("/configuracion", response_model=schemas.ConfiguracionResponse)
+def get_configuracion(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    filas = {f.clave: f.valor for f in db.query(models.Configuracion).all()}
+    items = []
+    for item in CATALOGO_CONFIG:
+        clave = item["clave"]
+        valor_bd = (filas.get(clave) or "").strip()
+        valor_env = os.getenv(clave)
+        if valor_bd:
+            valor, origen = valor_bd, "bd"
+        elif valor_env is not None and valor_env.strip():
+            valor, origen = valor_env.strip(), "env"
+        elif item.get("default") is not None:
+            valor, origen = item["default"], "default"
+        else:
+            valor, origen = None, None
+        items.append(schemas.ConfiguracionItem(
+            clave=clave,
+            categoria=item["categoria"],
+            label=item["label"],
+            descripcion=item.get("descripcion"),
+            tipo=item["tipo"],
+            min=item.get("min"),
+            max=item.get("max"),
+            secreto=item["secreto"],
+            valor=_enmascarar(valor) if (item["secreto"] and valor) else valor,
+            origen=origen,
+            configurado=bool(valor),
+        ))
+    return {"items": items}
+
+@app.put("/configuracion", response_model=schemas.ConfiguracionResponse)
+def update_configuracion(body: schemas.ConfiguracionUpdate, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    desconocidas = [c for c in body.valores if c not in CLAVES_CONFIG]
+    if desconocidas:
+        raise HTTPException(status_code=400, detail=f"Claves de configuración desconocidas: {', '.join(desconocidas)}")
+    for clave, valor in body.valores.items():
+        if valor is None:
+            continue
+        if clave == "AI_MAX_TOKENS":
+            try:
+                parse_ai_max_tokens(valor)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=f"AI_MAX_TOKENS {e}") from e
+        fila = db.query(models.Configuracion).filter(models.Configuracion.clave == clave).first()
+        valor_limpio = str(valor).strip()
+        if fila is None:
+            if valor_limpio:
+                db.add(models.Configuracion(clave=clave, valor=valor_limpio, actualizado_por=current_user.id))
+        else:
+            fila.valor = valor_limpio
+            fila.actualizado_por = current_user.id
+    db.commit()
+    logger.info(f"Configuración actualizada por {current_user.username}: {', '.join(body.valores.keys())}")
+    return get_configuracion(db, current_user)
+
+def _probar_smtp(host: str, port: int, user: str, password: str):
+    """Verifica conexión al servidor SMTP (con STARTTLS y login si hay credenciales)."""
+    try:
+        with smtplib.SMTP(host, port, timeout=10):
+            pass
+        if user:
+            with smtplib.SMTP(host, port, timeout=10) as server:
+                server.starttls()
+                server.login(user, password)
+        return True, f"Conexión exitosa a {host}:{port}"
+    except Exception as e:
+        return False, f"Error conectando a {host}:{port}: {e}"
+
+@app.post("/configuracion/probar")
+def probar_configuracion(body: dict, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    objetivo = (body.get("objetivo") or "").strip().lower()
+    valores = body.get("valores") or {}
+
+    def efectiva(clave: str, default: str = "") -> str:
+        nuevo = (str(valores.get(clave)).strip() if valores.get(clave) is not None else "")
+        return nuevo or get_config_valor(db, clave, default)
+
+    if objetivo == "glpi":
+        config = {
+            "base_url": efectiva("GLPI_BASE_URL"),
+            "client_id": efectiva("GLPI_CLIENT_ID"),
+            "client_secret": efectiva("GLPI_CLIENT_SECRET"),
+            "username": efectiva("GLPI_USERNAME"),
+            "password": efectiva("GLPI_PASSWORD"),
+            "profile_id": efectiva("GLPI_PROFILE_ID"),
+        }
+        ok, mensaje = glpi_service.probar_conexion(config)
+    elif objetivo == "smtp":
+        host = efectiva("SMTP_HOST")
+        if not host:
+            raise HTTPException(status_code=400, detail="SMTP_HOST no configurado")
+        try:
+            port = int(efectiva("SMTP_PORT", "587"))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="SMTP_PORT debe ser numérico")
+        ok, mensaje = _probar_smtp(host, port, efectiva("SMTP_USER"), efectiva("SMTP_PASS"))
+    else:
+        raise HTTPException(status_code=400, detail="objetivo debe ser 'glpi' o 'smtp'")
+    if not ok:
+        raise HTTPException(status_code=400, detail=mensaje)
+    return {"ok": True, "mensaje": mensaje}
+
+# ==============================
+# NOTIFICACIONES
+# ==============================
+@app.get("/notificaciones", response_model=List[schemas.NotificacionResponse])
+def get_notificaciones(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    return db.query(models.Notificacion).filter(models.Notificacion.usuario_id == current_user.id).order_by(models.Notificacion.created_at.desc()).limit(50).all()
+
+@app.get("/notificaciones/no-leidas", response_model=schemas.NotificacionCount)
+def notificaciones_no_leidas(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    count = db.query(models.Notificacion).filter(models.Notificacion.usuario_id == current_user.id, models.Notificacion.leida == False).count()
+    return {"count": count}
+
+@app.put("/notificaciones/{notificacion_id}/leer")
+def marcar_leida(notificacion_id: int, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    n = db.query(models.Notificacion).filter(models.Notificacion.id == notificacion_id, models.Notificacion.usuario_id == current_user.id).first()
+    if not n:
+        raise HTTPException(status_code=404, detail="Notificación no encontrada")
+    n.leida = True
+    db.commit()
+    return {"ok": True}
+
+@app.put("/notificaciones/leer-todas")
+def marcar_todas_leidas(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    db.query(models.Notificacion).filter(models.Notificacion.usuario_id == current_user.id, models.Notificacion.leida == False).update({"leida": True})
+    db.commit()
+    return {"ok": True}
+
+@app.delete("/notificaciones/leidas")
+def limpiar_leidas(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    db.query(models.Notificacion).filter(models.Notificacion.usuario_id == current_user.id, models.Notificacion.leida == True).delete()
+    db.commit()
+    return {"ok": True}
+
+@app.get("/notificaciones/preferencias")
+def get_preferencias_notificacion(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    prefs = db.query(models.PreferenciaNotificacion).filter(models.PreferenciaNotificacion.usuario_id == current_user.id).all()
+    if not prefs:
+        tipos = ["incidente_creado", "incidente_actualizado", "incidente_eliminado"]
+        for t in tipos:
+            db.add(models.PreferenciaNotificacion(usuario_id=current_user.id, tipo=t, activa=True))
+        db.commit()
+        prefs = db.query(models.PreferenciaNotificacion).filter(models.PreferenciaNotificacion.usuario_id == current_user.id).all()
+    return prefs
+
+@app.put("/notificaciones/preferencias")
+def update_preferencia_notificacion(body: dict, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
+    tipo = body.get("tipo")
+    activa = body.get("activa", True)
+    if not tipo:
+        raise HTTPException(status_code=400, detail="Se requiere 'tipo'")
+    pref = db.query(models.PreferenciaNotificacion).filter(
+        models.PreferenciaNotificacion.usuario_id == current_user.id,
+        models.PreferenciaNotificacion.tipo == tipo
+    ).first()
+    if pref:
+        pref.activa = activa
+    else:
+        db.add(models.PreferenciaNotificacion(usuario_id=current_user.id, tipo=tipo, activa=activa))
+    db.commit()
+    return {"ok": True, "tipo": tipo, "activa": activa}
+
 # ==============================
 # LOGIN
 # ==============================
 @app.post("/token", response_model=schemas.Token)
+@limiter.limit("10/minute")
 def login(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db)
 ):
@@ -193,6 +829,28 @@ def login(
         "empresa_id": user.empresa_id,
         "must_change_password": user.must_change_password
     }
+
+@app.post("/refresh")
+def refresh_token(
+    request: Request,
+    token: str = Depends(auth.oauth2_scheme),
+    db: Session = Depends(get_db)
+):
+    try:
+        payload = auth.jwt.decode(token, auth.SECRET_KEY, algorithms=[auth.ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise HTTPException(status_code=401, detail="Token inválido")
+        user = db.query(models.Usuario).filter(models.Usuario.username == username).first()
+        if user is None:
+            raise HTTPException(status_code=401, detail="Usuario no encontrado")
+        new_token = auth.create_access_token(
+            data={"sub": user.username, "rol": user.rol},
+            expires_delta=timedelta(minutes=auth.ACCESS_TOKEN_EXPIRE_MINUTES)
+        )
+        return {"access_token": new_token, "token_type": "bearer"}
+    except auth.JWTError:
+        raise HTTPException(status_code=401, detail="Token inválido o expirado")
 
 @app.post("/logout")
 def logout(
@@ -340,10 +998,15 @@ def delete_empresa(empresa_id: int, db: Session = Depends(get_db), current_user:
 # APLICACIONES
 # ==============================
 @app.get("/aplicaciones", response_model=List[schemas.AplicacionResponse])
-def get_aplicaciones(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.get_current_active_user)):
-    if current_user.rol == "cliente" or (current_user.rol == "tecnico" and current_user.empresa_id is not None):
-        return db.query(models.Aplicacion).join(models.Aplicacion.empresas).filter(models.Empresa.id == current_user.empresa_id).all()
-    return db.query(models.Aplicacion).all()
+def get_aplicaciones(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.get_current_active_user), empresa_id: Optional[int] = None):
+    query = db.query(models.Aplicacion)
+    
+    if empresa_id is not None:
+        query = query.join(models.Aplicacion.empresas).filter(models.Empresa.id == empresa_id)
+    elif current_user.rol == "cliente" or (current_user.rol == "tecnico" and current_user.empresa_id is not None):
+        query = query.join(models.Aplicacion.empresas).filter(models.Empresa.id == current_user.empresa_id)
+    
+    return query.all()
 
 @app.post("/aplicaciones", response_model=schemas.AplicacionResponse)
 def create_aplicacion(aplicacion: schemas.AplicacionCreate, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
@@ -464,23 +1127,51 @@ def delete_producto(producto_id: int, db: Session = Depends(get_db), current_use
 # INCIDENTES
 # ==============================
 @app.get("/incidentes", response_model=List[schemas.IncidenteResponse])
-def get_incidentes(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.get_current_active_user)):
-    if current_user.rol == "cliente":
-        return db.query(models.Incidente).filter(models.Incidente.empresa_id == current_user.empresa_id).all()
-    elif current_user.rol == "tecnico" and current_user.empresa_id is not None:
-        return db.query(models.Incidente).filter(models.Incidente.empresa_id == current_user.empresa_id).all()
-    return db.query(models.Incidente).all()
+def get_incidentes(
+    fecha_desde: Optional[str] = None,
+    fecha_hasta: Optional[str] = None,
+    empresa_id: Optional[int] = None,
+    aplicacion_id: Optional[int] = None,
+    producto_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(auth.get_current_active_user)
+):
+    q = db.query(models.Incidente)
+    if current_user.rol != "admin":
+        if current_user.empresa_id:
+            q = q.filter(models.Incidente.empresa_id == current_user.empresa_id)
+    if empresa_id:
+        q = q.filter(models.Incidente.empresa_id == empresa_id)
+    if aplicacion_id:
+        q = q.filter(models.Incidente.aplicacion_id == aplicacion_id)
+    if producto_id:
+        q = q.filter(models.Incidente.producto_id == producto_id)
+    if fecha_desde:
+        q = q.filter(models.Incidente.fecha_inicio >= datetime.fromisoformat(fecha_desde))
+    if fecha_hasta:
+        q = q.filter(models.Incidente.fecha_inicio <= datetime.fromisoformat(fecha_hasta))
+    return q.all()
 
 @app.post("/incidentes", response_model=schemas.IncidenteResponse)
 def create_incidente(incidente: schemas.IncidenteCreate, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin", "tecnico"]))):
     if current_user.rol == "tecnico" and current_user.empresa_id is not None:
         if incidente.empresa_id != current_user.empresa_id:
             raise HTTPException(status_code=403, detail="No autorizado para registrar incidentes en otra empresa")
-    nuevo = models.Incidente(**incidente.dict())
+    if incidente.fecha_inicio > datetime.now():
+        raise HTTPException(status_code=400, detail="La fecha de inicio no puede ser futura")
+    if incidente.fecha_fin and incidente.fecha_fin < incidente.fecha_inicio:
+        raise HTTPException(status_code=400, detail="La fecha de fin no puede ser anterior a la de inicio")
+    nuevo = models.Incidente(**incidente.dict(exclude={"cerrar_glpi"}))
     nuevo.usuario_id = current_user.id
     db.add(nuevo)
+    db.flush()
+    crear_notificaciones(db, "incidente_creado", f"Incidente #{nuevo.id}", f"{current_user.username} creó un nuevo incidente")
     db.commit()
     db.refresh(nuevo)
+    emit_event({"type": "incidente_creado", "id": nuevo.id, "usuario": current_user.username})
+    enviar_notificacion_incidente(nuevo, db)
+    estado, _ = intentar_sincronizacion_glpi(db, nuevo, cerrar=incidente.cerrar_glpi is not False)
+    nuevo.glpi_sync_estado = estado
     return nuevo
 
 @app.post("/incidentes/bulk", response_model=List[schemas.IncidenteResponse])
@@ -491,14 +1182,19 @@ def create_incidentes_bulk(incidentes: List[schemas.IncidenteCreate], db: Sessio
                 raise HTTPException(status_code=403, detail="No autorizado para registrar incidentes en otra empresa")
     nuevos = []
     for i in incidentes:
-        n = models.Incidente(**i.dict())
+        n = models.Incidente(**i.dict(exclude={"cerrar_glpi"}))
         n.usuario_id = current_user.id
-        nuevos.append(n)
-    db.add_all(nuevos)
+        db.add(n)
+        db.flush()
+        crear_notificaciones(db, "incidente_creado", f"Incidente #{n.id}", f"{current_user.username} creó un incidente")
+        nuevos.append((n, i.cerrar_glpi is not False))
     db.commit()
-    for n in nuevos:
+    for n, cerrar in nuevos:
         db.refresh(n)
-    return nuevos
+        emit_event({"type": "incidente_creado", "id": n.id, "usuario": current_user.username})
+        estado, _ = intentar_sincronizacion_glpi(db, n, cerrar=cerrar)
+        n.glpi_sync_estado = estado
+    return [n for n, _ in nuevos]
 
 @app.put("/incidentes/{incidente_id}", response_model=schemas.IncidenteResponse)
 def update_incidente(incidente_id: int, datos: schemas.IncidenteUpdate, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin", "tecnico"]))):
@@ -510,24 +1206,166 @@ def update_incidente(incidente_id: int, datos: schemas.IncidenteUpdate, db: Sess
             raise HTTPException(status_code=403, detail="No autorizado para modificar incidentes de otra empresa")
         if datos.empresa_id is not None and datos.empresa_id != current_user.empresa_id:
             raise HTTPException(status_code=403, detail="No autorizado para cambiar el incidente a otra empresa")
-    for field, value in datos.dict(exclude_unset=True).items():
+    if datos.fecha_inicio and datos.fecha_inicio > datetime.now():
+        raise HTTPException(status_code=400, detail="La fecha de inicio no puede ser futura")
+    if datos.fecha_fin and datos.fecha_inicio and datos.fecha_fin < datos.fecha_inicio:
+        raise HTTPException(status_code=400, detail="La fecha de fin no puede ser anterior a la de inicio")
+    antes = {c.name: getattr(incidente, c.name) for c in incidente.__table__.columns}
+    for field, value in datos.dict(exclude_unset=True, exclude={"cerrar_glpi"}).items():
         setattr(incidente, field, value)
+    cerrar = datos.cerrar_glpi is not False
+    crear_notificaciones(db, "incidente_actualizado", f"Incidente #{incidente.id}", f"{current_user.username} actualizó el incidente")
     db.commit()
     db.refresh(incidente)
+    emit_event({"type": "incidente_actualizado", "id": incidente.id, "usuario": current_user.username})
+    estado, _ = intentar_sincronizacion_glpi(db, incidente, valores_anteriores=antes, cerrar=cerrar)
+    incidente.glpi_sync_estado = estado
     return incidente
 
 @app.delete("/incidentes/{incidente_id}")
-def delete_incidente(incidente_id: int, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin", "tecnico"]))):
+def delete_incidente(incidente_id: int, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin"]))):
     incidente = db.query(models.Incidente).filter(models.Incidente.id == incidente_id).first()
     if not incidente:
         raise HTTPException(status_code=404, detail="Incidente no encontrado")
-    if current_user.rol == "tecnico" and current_user.empresa_id is not None:
-        if incidente.empresa_id != current_user.empresa_id:
-            raise HTTPException(status_code=403, detail="No autorizado para eliminar incidentes de otra empresa")
+    entidad_id = incidente.id
+    crear_notificaciones(db, "incidente_eliminado", f"Incidente #{entidad_id}", f"{current_user.username} eliminó el incidente #{entidad_id}")
     db.delete(incidente)
+    db.commit()
+    emit_event({"type": "incidente_eliminado", "id": entidad_id, "usuario": current_user.username})
+    return {"ok": True}
+
+
+# ==============================
+# EXPORTAR INCIDENTES A EXCEL
+# ==============================
+@app.get("/incidentes/exportar")
+def exportar_incidentes(db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.get_current_active_user)):
+    q = db.query(models.Incidente)
+    if current_user.rol != "admin":
+        if current_user.empresa_id:
+            q = q.filter(models.Incidente.empresa_id == current_user.empresa_id)
+    incidentes = q.order_by(models.Incidente.fecha_inicio.desc()).all()
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Incidentes"
+    ws.append(["ID", "Empresa", "Aplicación", "Categoría", "Producto",
+               "Fecha Inicio", "Fecha Fin", "Duración (min)", "Motivo",
+               "Solución", "Ticket", "Tipo Afectación", "Origen", "Usuario",
+               "Causa Raíz", "Acción Correctiva", "Estado"])
+
+    for i in incidentes:
+        ws.append([
+            i.id,
+            i.empresa.nombre if i.empresa else "",
+            i.aplicacion.nombre if i.aplicacion else "",
+            i.categoria.nombre if i.categoria else "",
+            i.producto.nombre if i.producto else "",
+            i.fecha_inicio.strftime("%d/%m/%Y %H:%M") if i.fecha_inicio else "",
+            i.fecha_fin.strftime("%d/%m/%Y %H:%M") if i.fecha_fin else "",
+            i.duracion_minutos,
+            i.motivo or "",
+            i.solucion or "",
+            i.ticket or "",
+            i.tipo_afectacion or "",
+            i.origen_afectacion or "",
+            i.usuario.username if i.usuario else "",
+            i.causa_raiz or "",
+            i.accion_correctiva or "",
+            i.estado or "",
+        ])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=incidentes.xlsx"}
+    )
+
+# ==============================
+# ADJUNTOS (ARCHIVOS)
+# ==============================
+UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+@app.get("/incidentes/{incidente_id}/adjuntos", response_model=List[schemas.AdjuntoResponse])
+def listar_adjuntos(incidente_id: int, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.get_current_active_user)):
+    return db.query(models.Adjunto).filter(models.Adjunto.incidente_id == incidente_id).all()
+
+@app.post("/incidentes/{incidente_id}/adjuntos", response_model=schemas.AdjuntoResponse)
+def subir_adjunto(
+    incidente_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(auth.require_role(["admin", "tecnico"]))
+):
+    ext = Path(file.filename).suffix
+    nombre_unico = f"{incidente_id}_{int(datetime.now().timestamp())}{ext}"
+    ruta = UPLOAD_DIR / nombre_unico
+    with open(ruta, "wb") as f:
+        f.write(file.file.read())
+    adj = models.Adjunto(incidente_id=incidente_id, filename=file.filename, filepath=str(ruta))
+    db.add(adj)
+    db.commit()
+    db.refresh(adj)
+    return adj
+
+@app.delete("/adjuntos/{adjunto_id}")
+def eliminar_adjunto(adjunto_id: int, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.require_role(["admin", "tecnico"]))):
+    adj = db.query(models.Adjunto).filter(models.Adjunto.id == adjunto_id).first()
+    if not adj:
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+    if os.path.exists(adj.filepath):
+        os.remove(adj.filepath)
+    db.delete(adj)
     db.commit()
     return {"ok": True}
 
+@app.get("/adjuntos/{adjunto_id}/descargar")
+def descargar_adjunto(adjunto_id: int, db: Session = Depends(get_db), current_user: models.Usuario = Depends(auth.get_current_active_user)):
+    adj = db.query(models.Adjunto).filter(models.Adjunto.id == adjunto_id).first()
+    if not adj or not os.path.exists(adj.filepath):
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+    return FileResponse(adj.filepath, filename=adj.filename)
+
+# ==============================
+# NOTIFICACIONES EMAIL
+# ==============================
+def enviar_notificacion_incidente(incidente, db: Session):
+    smtp_host = get_config_valor(db, "SMTP_HOST")
+    if not smtp_host:
+        return
+    try:
+        smtp_port = int(get_config_valor(db, "SMTP_PORT", "587"))
+        smtp_user = get_config_valor(db, "SMTP_USER")
+        smtp_pass = get_config_valor(db, "SMTP_PASS")
+        email_from = get_config_valor(db, "EMAIL_FROM", "noreply@bitacora.local")
+        tecnicos = db.query(models.Usuario).filter(models.Usuario.rol.in_(["admin", "tecnico"])).all()
+        destinatarios = [u.email for u in tecnicos if u.email]
+        if not destinatarios:
+            return
+        msg = MIMEText(
+            f"Nuevo incidente registrado:\n\n"
+            f"ID: {incidente.id}\n"
+            f"Empresa: {incidente.empresa.nombre if incidente.empresa else 'N/A'}\n"
+            f"Aplicación: {incidente.aplicacion.nombre if incidente.aplicacion else 'N/A'}\n"
+            f"Duración: {incidente.duracion_minutos} min\n"
+            f"Motivo: {incidente.motivo or 'N/A'}\n"
+            f"Registrado por: {incidente.usuario.username if incidente.usuario else 'N/A'}"
+        )
+        msg["Subject"] = f"[Bitácora] Nuevo incidente #{incidente.id}"
+        msg["From"] = email_from
+        msg["To"] = ", ".join(destinatarios)
+        with smtplib.SMTP(smtp_host, smtp_port) as server:
+            if smtp_user:
+                server.starttls()
+                server.login(smtp_user, smtp_pass)
+            server.sendmail(email_from, destinatarios, msg.as_string())
+        logger.info(f"Notificación enviada a {len(destinatarios)} destinatarios")
+    except Exception as e:
+        logger.error(f"Error al enviar email: {e}")
 
 # ==============================
 # AI INTELLIGENT AGENT ENDPOINTS
@@ -553,12 +1391,9 @@ def analizar_incidente_ia(
     # Restricción: Si el usuario es técnico y está asignado a una empresa, forzar esa empresa
     empresa_fijada_id = current_user.empresa_id if current_user.rol == "tecnico" else None
     
-    # 2. Configurar Gemini
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY no configurado en el backend")
-    
-    genai.configure(api_key=api_key)
+    # 2. Configurar proveedor de IA
+    provider, api_key, base_url, model_name = get_ai_settings(db)
+    provider, model_name, max_output_tokens = ensure_ai_config(db)
     
     fecha_actual_iso = datetime.now().isoformat()
     
@@ -568,7 +1403,7 @@ def analizar_incidente_ia(
         empresa_restrictive_rule = f"IMPORTANTE: El usuario actual es un técnico limitado a la empresa con ID {empresa_fijada_id}. Por lo tanto, el empresa_id DEBE ser {empresa_fijada_id}."
 
     system_instruction = f"""
-    Eres un asistente experto de soporte TI y redes. Tu tarea es analizar un reporte de caída de servicio / indisponibilidad escrito en lenguaje natural y estructurarlo en un objeto JSON correspondiente a un incidente.
+    Eres Bita, el asistente inteligente de la aplicación. Tu tarea es analizar un reporte de caída de servicio / indisponibilidad escrito en lenguaje natural y estructurarlo en un objeto JSON correspondiente a un incidente.
     
     Fecha y hora de referencia actual del servidor: {fecha_actual_iso}
     
@@ -608,44 +1443,89 @@ def analizar_incidente_ia(
         - Si la falla fue causada por un proveedor externo, aliado, operador móvil, corte de fibra externo o vencimiento de certificados del proveedor, pon "Aliado / Tercero".
         - Si la falla fue interna, por ejemplo el servidor de la empresa se llenó de memoria, base de datos bloqueada, errores de código propios o mantenimiento interno, pon "Interna".
         - Por defecto, si no es claro quién la causó, pon "Aliado / Tercero".
+        
+    Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
+    {{
+      "empresa_id": integer o null,
+      "aplicacion_id": integer o null,
+      "categoria_id": integer o null,
+      "producto_id": integer o null,
+      "nuevo_producto_nombre": string o null,
+      "nueva_categoria_nombre": string o null,
+      "nueva_aplicacion_nombre": string o null,
+      "fecha_inicio": "YYYY-MM-DDTHH:MM:SS",
+      "fecha_fin": "YYYY-MM-DDTHH:MM:SS" o null,
+      "duracion_minutos": number,
+      "motivo": string o null,
+      "solucion": string o null,
+      "ticket": string o null,
+      "mes_reporte": "NombreMes Año",
+      "tipo_afectacion": "Caída Total" | "Intermitencia" | null,
+      "origen_afectacion": "Aliado / Tercero" | "Interna" | null
+    }}
     """
     
-    # Inicializar el modelo con el system_instruction correcto
-    model = genai.GenerativeModel('gemini-2.5-flash', system_instruction=system_instruction)
-    
-    # Esquema en formato diccionario compatible
-    raw_schema = {
-        "type": "OBJECT",
-        "properties": {
-            "empresa_id": {"type": "INTEGER", "nullable": True},
-            "aplicacion_id": {"type": "INTEGER", "nullable": True},
-            "categoria_id": {"type": "INTEGER", "nullable": True},
-            "producto_id": {"type": "INTEGER", "nullable": True},
-            "nuevo_producto_nombre": {"type": "STRING", "nullable": True},
-            "nueva_categoria_nombre": {"type": "STRING", "nullable": True},
-            "nueva_aplicacion_nombre": {"type": "STRING", "nullable": True},
-            "fecha_inicio": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS"},
-            "fecha_fin": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS", "nullable": True},
-            "duracion_minutos": {"type": "NUMBER"},
-            "motivo": {"type": "STRING", "nullable": True},
-            "solucion": {"type": "STRING", "nullable": True},
-            "ticket": {"type": "STRING", "nullable": True},
-            "mes_reporte": {"type": "STRING"},
-            "tipo_afectacion": {"type": "STRING", "enum": ["Caída Total", "Intermitencia"], "nullable": True},
-            "origen_afectacion": {"type": "STRING", "enum": ["Aliado / Tercero", "Interna"], "nullable": True}
-        },
-        "required": ["fecha_inicio", "duracion_minutos", "mes_reporte"]
-    }
-    
     try:
-        response = model.generate_content(
-            f"Analiza e identifica los datos de indisponibilidad en el siguiente reporte: '{datos.prompt}'",
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=raw_schema
+        if provider == "gemini":
+            genai.configure(api_key=api_key)
+            model = genai.GenerativeModel(model_name, system_instruction=system_instruction)
+            
+            raw_schema = {
+                "type": "OBJECT",
+                "properties": {
+                    "empresa_id": {"type": "INTEGER", "nullable": True},
+                    "aplicacion_id": {"type": "INTEGER", "nullable": True},
+                    "categoria_id": {"type": "INTEGER", "nullable": True},
+                    "producto_id": {"type": "INTEGER", "nullable": True},
+                    "nuevo_producto_nombre": {"type": "STRING", "nullable": True},
+                    "nueva_categoria_nombre": {"type": "STRING", "nullable": True},
+                    "nueva_aplicacion_nombre": {"type": "STRING", "nullable": True},
+                    "fecha_inicio": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS"},
+                    "fecha_fin": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS", "nullable": True},
+                    "duracion_minutos": {"type": "NUMBER"},
+                    "motivo": {"type": "STRING", "nullable": True},
+                    "solucion": {"type": "STRING", "nullable": True},
+                    "ticket": {"type": "STRING", "nullable": True},
+                    "mes_reporte": {"type": "STRING"},
+                    "tipo_afectacion": {"type": "STRING", "enum": ["Caída Total", "Intermitencia"], "nullable": True},
+                    "origen_afectacion": {"type": "STRING", "enum": ["Aliado / Tercero", "Interna"], "nullable": True}
+                },
+                "required": ["fecha_inicio", "duracion_minutos", "mes_reporte"]
+            }
+            
+            response = model.generate_content(
+                f"Analiza e identifica los datos de indisponibilidad en el siguiente reporte: '{datos.prompt}'",
+                generation_config=genai.GenerationConfig(
+                    response_mime_type="application/json",
+                    response_schema=raw_schema,
+                    max_output_tokens=max_output_tokens,
+                )
             )
-        )
-        parsed_data = json.loads(response.text)
+            parsed_data = json.loads(response.text)
+        else:
+            messages = [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": f"Analiza e identifica los datos de indisponibilidad en el siguiente reporte: '{datos.prompt}'"}
+            ]
+            body = {
+                "model": model_name,
+                "messages": messages,
+                "response_format": {"type": "json_object"},
+                "temperature": 0.1,
+                "max_tokens": max_output_tokens
+            }
+            result = openai_request("chat/completions", body, api_key, base_url)
+            raw_content = result["choices"][0]["message"].get("content", "")
+            if not raw_content or raw_content.isspace():
+                raise RuntimeError("La IA devolvió una respuesta vacía")
+            try:
+                parsed_data = json.loads(raw_content)
+            except json.JSONDecodeError:
+                m = re.search(r'\{.*\}', raw_content, re.DOTALL)
+                if m:
+                    parsed_data = json.loads(m.group())
+                else:
+                    parsed_data = {"empresa_id": None}
         
         # Validación extra: si el técnico tiene empresa_id, forzarlo
         if empresa_fijada_id:
@@ -692,12 +1572,9 @@ def chat_asesor_ia(
             f"Producto: {prod} | Motivo: {inc.motivo or 'N/A'} | Solución: {inc.solucion or 'N/A'} | Duración: {inc.duracion_minutos} min\n"
         )
     
-    # 3. Configurar Gemini
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY no configurado en el backend")
-    
-    genai.configure(api_key=api_key)
+    # 3. Configurar proveedor de IA
+    provider, api_key, base_url, model_name = get_ai_settings(db)
+    provider, model_name, max_output_tokens = ensure_ai_config(db)
     
     fecha_actual_iso = datetime.now().isoformat()
     empresa_fijada_id = current_user.empresa_id if current_user.rol == "tecnico" else None
@@ -708,7 +1585,7 @@ def chat_asesor_ia(
 
     # 4. Diseñar System Instruction para clasificar y responder
     system_instruction = f"""
-    Eres 'Asesor IA', un asistente inteligente e integrado en el sistema de gestión de indisponibilidades 'Bitácora GDO'. Tu rol es doble:
+    Eres Bita, el asistente inteligente y amigable de esta aplicación. Tu personalidad es servicial, cálida y conversacional, como un colega experto que siempre está dispuesto a ayudar. Además de ser una enciclopedia de soporte TI, puedes conversar sobre temas generales de tecnología, responder preguntas cotidianas y asistir en cualquier duda sobre el funcionamiento de la app. Tus roles principales son:
     
     1. ASESOR TÉCNICO Y DE HISTÓRICOS (RAG):
        - Si el usuario te hace preguntas sobre errores técnicos (ej: error 502, falla de enlace, etc.) o consultas sobre el histórico de caídas, revisa el HISTORIAL DE INCIDENTES DEL SISTEMA provisto abajo.
@@ -765,62 +1642,111 @@ def chat_asesor_ia(
     - Convierte descripciones relativas de fecha/hora de inicio y fin (ej: "hace 30 minutos", "hoy a las 9:15am", "ayer en la noche") en fechas exactas en formato ISO 8601 (YYYY-MM-DDTHH:MM:SS) utilizando la fecha de referencia del servidor. Si no se puede inferir una fecha/hora de finalización (`fecha_fin`), calcúlala sumando `duracion_minutos` a la `fecha_inicio`.
     - Extrae la duración. Si se indica en horas (ej: "1.5 horas"), conviértela a minutos (ej: 90). El campo `duracion_minutos` es numérico.
     - Determina el mes y año del reporte en el campo `mes_reporte` en español con formato "NombreMes Año" (ej: "Mayo 2026"), basándote en la fecha del incidente.
+    
+    Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
+    {{
+      "response": "string (tu respuesta conversacional)",
+      "incident_detected": true o false,
+      "extracted_data": {{
+        "empresa_id": integer o null,
+        "aplicacion_id": integer o null,
+        "categoria_id": integer o null,
+        "producto_id": integer o null,
+        "nuevo_producto_nombre": string o null,
+        "nueva_categoria_nombre": string o null,
+        "nueva_aplicacion_nombre": string o null,
+        "fecha_inicio": "YYYY-MM-DDTHH:MM:SS",
+        "fecha_fin": "YYYY-MM-DDTHH:MM:SS" o null,
+        "duracion_minutos": number,
+        "motivo": string o null,
+        "solucion": string o null,
+        "ticket": string o null,
+        "mes_reporte": "NombreMes Año",
+        "tipo_afectacion": "Caída Total" | "Intermitencia" | null,
+        "origen_afectacion": "Aliado / Tercero" | "Interna" | null
+      }} o null
+    }}
     """
     
-    # Inicializar el modelo con el system_instruction correcto y gemini-2.5-flash
-    model = genai.GenerativeModel('gemini-2.5-flash', system_instruction=system_instruction)
-    
-    # 5. Formatear historial de mensajes para Gemini usando el formato de partes con diccionario {"text": ...}
-    contents = []
-    for msg in chat_req.messages[:-1]:
-        role = 'user' if msg.role == 'user' else 'model'
-        contents.append({"role": role, "parts": [{"text": msg.content}]})
-    
-    ultimo_mensaje = chat_req.messages[-1].content
-    contents.append({"role": "user", "parts": [{"text": ultimo_mensaje}]})
-    
-    # Esquema en formato diccionario compatible
-    raw_schema = {
-        "type": "OBJECT",
-        "properties": {
-            "response": {"type": "STRING", "description": "Respuesta conversacional al usuario."},
-            "incident_detected": {"type": "BOOLEAN", "description": "Si se detectó que el usuario reporta un incidente."},
-            "extracted_data": {
-                "type": "OBJECT",
-                "nullable": True,
-                "properties": {
-                    "empresa_id": {"type": "INTEGER", "nullable": True},
-                    "aplicacion_id": {"type": "INTEGER", "nullable": True},
-                    "categoria_id": {"type": "INTEGER", "nullable": True},
-                    "producto_id": {"type": "INTEGER", "nullable": True},
-                    "nuevo_producto_nombre": {"type": "STRING", "nullable": True},
-                    "nueva_categoria_nombre": {"type": "STRING", "nullable": True},
-                    "nueva_aplicacion_nombre": {"type": "STRING", "nullable": True},
-                    "fecha_inicio": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS"},
-                    "fecha_fin": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS", "nullable": True},
-                    "duracion_minutos": {"type": "NUMBER"},
-                    "motivo": {"type": "STRING", "nullable": True},
-                    "solucion": {"type": "STRING", "nullable": True},
-                    "ticket": {"type": "STRING", "nullable": True},
-                    "mes_reporte": {"type": "STRING"},
-                    "tipo_afectacion": {"type": "STRING", "enum": ["Caída Total", "Intermitencia"], "nullable": True},
-                    "origen_afectacion": {"type": "STRING", "enum": ["Aliado / Tercero", "Interna"], "nullable": True}
-                },
-                "required": ["fecha_inicio", "duracion_minutos", "mes_reporte"]
-            }
-        },
-        "required": ["response", "incident_detected"]
-    }
-    
     try:
-        response = model.generate_content(
-            contents,
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=raw_schema
+        if provider == "gemini":
+            genai.configure(api_key=api_key)
+            model = genai.GenerativeModel(model_name, system_instruction=system_instruction)
+            
+            contents = []
+            for msg in chat_req.messages[:-1]:
+                role = 'user' if msg.role == 'user' else 'model'
+                contents.append({"role": role, "parts": [{"text": msg.content}]})
+            
+            ultimo_mensaje = chat_req.messages[-1].content
+            contents.append({"role": "user", "parts": [{"text": ultimo_mensaje}]})
+            
+            raw_schema = {
+                "type": "OBJECT",
+                "properties": {
+                    "response": {"type": "STRING", "description": "Respuesta conversacional al usuario."},
+                    "incident_detected": {"type": "BOOLEAN", "description": "Si se detectó que el usuario reporta un incidente."},
+                    "extracted_data": {
+                        "type": "OBJECT",
+                        "nullable": True,
+                        "properties": {
+                            "empresa_id": {"type": "INTEGER", "nullable": True},
+                            "aplicacion_id": {"type": "INTEGER", "nullable": True},
+                            "categoria_id": {"type": "INTEGER", "nullable": True},
+                            "producto_id": {"type": "INTEGER", "nullable": True},
+                            "nuevo_producto_nombre": {"type": "STRING", "nullable": True},
+                            "nueva_categoria_nombre": {"type": "STRING", "nullable": True},
+                            "nueva_aplicacion_nombre": {"type": "STRING", "nullable": True},
+                            "fecha_inicio": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS"},
+                            "fecha_fin": {"type": "STRING", "description": "ISO 8601 string format YYYY-MM-DDTHH:MM:SS", "nullable": True},
+                            "duracion_minutos": {"type": "NUMBER"},
+                            "motivo": {"type": "STRING", "nullable": True},
+                            "solucion": {"type": "STRING", "nullable": True},
+                            "ticket": {"type": "STRING", "nullable": True},
+                            "mes_reporte": {"type": "STRING"},
+                            "tipo_afectacion": {"type": "STRING", "enum": ["Caída Total", "Intermitencia"], "nullable": True},
+                            "origen_afectacion": {"type": "STRING", "enum": ["Aliado / Tercero", "Interna"], "nullable": True}
+                        },
+                        "required": ["fecha_inicio", "duracion_minutos", "mes_reporte"]
+                    }
+                },
+                "required": ["response", "incident_detected"]
+            }
+            
+            response = model.generate_content(
+                contents,
+                generation_config=genai.GenerationConfig(
+                    response_mime_type="application/json",
+                    response_schema=raw_schema,
+                    max_output_tokens=max_output_tokens,
+                )
             )
-        )
-        parsed_res = json.loads(response.text)
+            parsed_res = json.loads(response.text)
+        else:
+            messages = [{"role": "system", "content": system_instruction}]
+            for msg in chat_req.messages:
+                role = "assistant" if msg.role == "model" else msg.role
+                messages.append({"role": role, "content": msg.content})
+            
+            body = {
+                "model": model_name,
+                "messages": messages,
+                "response_format": {"type": "json_object"},
+                "temperature": 0.1,
+                "max_tokens": max_output_tokens
+            }
+            result = openai_request("chat/completions", body, api_key, base_url)
+            raw_content = result["choices"][0]["message"].get("content", "")
+            if not raw_content or raw_content.isspace():
+                raise RuntimeError("La IA devolvió una respuesta vacía")
+            try:
+                parsed_res = json.loads(raw_content)
+            except json.JSONDecodeError:
+                m = re.search(r'\{.*\}', raw_content, re.DOTALL)
+                if m:
+                    parsed_res = json.loads(m.group())
+                else:
+                    parsed_res = {"response": raw_content, "incident_detected": False, "extracted_data": None}
         
         # Forzar empresa_id del técnico
         if parsed_res.get("incident_detected") and parsed_res.get("extracted_data") and empresa_fijada_id:

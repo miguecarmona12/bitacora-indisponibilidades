@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict ,EmailStr
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 # --- EMPRESA ---
 
@@ -96,6 +96,9 @@ class IncidenteBase(BaseModel):
     mes_reporte: str
     tipo_afectacion: Optional[str] = None
     origen_afectacion: Optional[str] = None
+    causa_raiz: Optional[str] = None
+    accion_correctiva: Optional[str] = None
+    estado: Optional[str] = "abierto"
 
 
 class IncidenteUpdate(BaseModel):
@@ -111,6 +114,10 @@ class IncidenteUpdate(BaseModel):
     ticket: str | None = None
     tipo_afectacion: Optional[str] = None
     origen_afectacion: Optional[str] = None
+    causa_raiz: Optional[str] = None
+    accion_correctiva: Optional[str] = None
+    estado: Optional[str] = None
+    cerrar_glpi: Optional[bool] = None  # transitorio: True cierra el caso GLPI, False solo comenta
 
 
 class UsuarioBase(BaseModel):
@@ -146,12 +153,14 @@ class TokenData(BaseModel):
 
 
 class IncidenteCreate(IncidenteBase):
-    pass
+    cerrar_glpi: Optional[bool] = None  # transitorio: True cierra el caso GLPI, False solo comenta
 
 
 class IncidenteResponse(IncidenteBase):
     id: int
     usuario_id: int | None = None
+    glpi_sync_at: Optional[datetime] = None
+    glpi_sync_estado: Optional[str] = None  # transitorio: "publicado" | "sin_match" | "error" | "desactivado"
     empresa: Optional[EmpresaResponse] = None
     aplicacion: Optional[AplicacionResponse] = None
     categoria: Optional[CategoriaResponse] = None
@@ -178,6 +187,29 @@ class ChangePasswordRequest(BaseModel):
     username: str
     old_password: str
     new_password: str
+
+
+# --- CONFIGURACIÓN (panel de ajustes) ---
+class ConfiguracionItem(BaseModel):
+    clave: str
+    categoria: str
+    label: str
+    descripcion: Optional[str] = None
+    tipo: str = "text"  # text | password | number
+    min: Optional[int] = None
+    max: Optional[int] = None
+    secreto: bool = False
+    valor: Optional[str] = None  # enmascarado si es secreto
+    origen: Optional[str] = None  # "bd" (panel) | "env" (entorno) | "default" | None
+    configurado: bool = False
+
+
+class ConfiguracionResponse(BaseModel):
+    items: List[ConfiguracionItem]
+
+
+class ConfiguracionUpdate(BaseModel):
+    valores: Dict[str, Optional[str]]
 
 
 # --- AI ENDPOINTS SCHEMAS ---
@@ -221,4 +253,49 @@ class AIChatResponse(BaseModel):
     response: str
     incident_detected: bool  # Indica si se detectó una intención de reportar indisponibilidad
     extracted_data: Optional[IncidenteExtraidoResponse] = None
+
+# --- FEATURE FLAGS ---
+class FeatureFlagResponse(BaseModel):
+    flag: str
+    activo: bool
+
+class FeatureFlagUpdate(BaseModel):
+    activo: bool
+
+# --- AI CONFIG ---
+class AIConfigResponse(BaseModel):
+    provider: str
+    model: Optional[str] = None
+    api_key_set: bool          # True si hay una key guardada (nunca se devuelve el valor real)
+    base_url: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    model_config = ConfigDict(from_attributes=True)
+
+class AIConfigUpdate(BaseModel):
+    provider: str
+    model: Optional[str] = None
+    api_key: Optional[str] = None   # None = no cambiar la key existente
+    base_url: Optional[str] = None
+
+# --- NOTIFICACIONES ---
+class NotificacionResponse(BaseModel):
+    id: int
+    usuario_id: Optional[int] = None
+    tipo: str
+    titulo: str
+    mensaje: Optional[str] = None
+    leida: bool
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+class NotificacionCount(BaseModel):
+    count: int
+
+# --- ADJUNTOS ---
+class AdjuntoResponse(BaseModel):
+    id: int
+    incidente_id: int
+    filename: str
+    uploaded_at: datetime
+    model_config = ConfigDict(from_attributes=True)
 

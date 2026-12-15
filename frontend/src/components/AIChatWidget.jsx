@@ -1,52 +1,74 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useLocation } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import ReactMarkdown from 'react-markdown';
 import { 
   MessageSquare, Send, X, Bot, User, Sparkles, 
-  CheckCircle2, AlertTriangle, Loader2, HelpCircle 
+  CheckCircle2, AlertTriangle, Loader2, HelpCircle,
+  Lightbulb, Zap, TrendingUp, BarChart3
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { bitacoraService, authService } from '../services/api';
+import { useFeatureFlags } from '../hooks/useFeatureFlags';
+
+const SUGGESTED_PROMPTS = [
+  { icon: Zap, text: 'Registrar caída de internet', label: 'Registrar caída' },
+  { icon: TrendingUp, text: '¿Cuántos incidentes hubo este mes?', label: 'Incidentes del mes' },
+  { icon: BarChart3, text: '¿Cuál fue el incidente más largo?', label: 'Incidente más largo' },
+  { icon: Lightbulb, text: '¿Qué soluciones me recomiendas?', label: 'Recomendaciones' },
+];
+
+const CHAT_DARK_STYLES = `
+  .dark .chat-window { background: #1a1a2e !important; border-color: #2e2e4e !important; }
+  .dark .chat-msgs { background: #14141f !important; }
+  .dark .chat-input-wrap { background: #1a1a2e !important; border-color: #2e2e4e !important; }
+  .dark .chat-input { background: #14141f !important; border-color: #2e2e4e !important; color: #f1f1f6 !important; }
+  .dark .chat-input::placeholder { color: #6b6b80 !important; }
+  .dark .chat-msg-user { background: #7c3aed !important; }
+  .dark .chat-msg-bot { background: #1e1e32 !important; border-color: #2e2e4e !important; color: #f1f1f6 !important; }
+  .dark .chat-card { background: #1e1e32 !important; border-color: #2e2e4e !important; }
+  .dark .chat-card .text-gray-900, .dark .chat-card .font-semibold.text-gray-900 { color: #f1f1f6 !important; }
+  .dark .chat-card .text-gray-800 { color: #d1d1e0 !important; }
+  .dark .chat-card .text-gray-700 { color: #c1c1d0 !important; }
+  .dark .chat-card .text-gray-400, .dark .chat-card .font-semibold.text-gray-400 { color: #8a8aa0 !important; }
+  .dark .chat-card .text-gray-500 { color: #7a7a90 !important; }
+  .dark .chat-card .text-red-500 { color: #f87171 !important; }
+`;
+
 const AIChatWidget = () => {
+  const location = useLocation();
+  const flags = useFeatureFlags();
+
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState([]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
   
-  // Catálogos locales para mostrar nombres en lugar de IDs en la previsualización
-  const [catalogos, setCatalogos] = useState({
-    empresas: [],
-    aplicaciones: [],
-    categorias: [],
-    productos: []
-  });
-
   const chatEndRef = useRef(null);
   const currentUser = authService.getCurrentUser();
 
-  // Cargar catálogos iniciales al montar
-  useEffect(() => {
-    if (isOpen) {
-      (async () => {
-        try {
-          const [e, a, c, p] = await Promise.all([
-            bitacoraService.getEmpresas(),
-            bitacoraService.getAplicaciones(),
-            bitacoraService.getCategorias(),
-            bitacoraService.getProductos()
-          ]);
-          setCatalogos({ empresas: e, aplicaciones: a, categorias: c, productos: p });
-        } catch (err) {
-          console.error("Error al cargar catálogos en Chat IA:", err);
-        }
-      })();
-    }
-  }, [isOpen]);
+  const { data: catalogos = { empresas: [], aplicaciones: [], categorias: [], productos: [] } } = useQuery({
+    queryKey: ['chat-catalogos'],
+    queryFn: async () => {
+      const [e, a, c, p] = await Promise.all([
+        bitacoraService.getEmpresas(),
+        bitacoraService.getAplicaciones(),
+        bitacoraService.getCategorias(),
+        bitacoraService.getProductos()
+      ]);
+      return { empresas: e, aplicaciones: a, categorias: c, productos: p };
+    },
+    enabled: isOpen,
+    staleTime: 5 * 60 * 1000,
+  });
 
   // Mensaje de bienvenida inicial
   useEffect(() => {
     setMessages([
       {
         role: 'model',
-        content: `¡Hola ${currentUser.username}! 👋 Soy tu **Asesor de IA GDO**.\n\nPuedo ayudarte en dos cosas:\n1. **Registrar incidentes rápido**: Escribe un reporte en lenguaje natural (ej: *"Caída de Claro por 40 min hoy a las 10 am en Banca Móvil por falla de fibra. Se solucionó reiniciando el enrutador"*).\n2. **Asesoría técnica**: Pregúntame sobre soluciones anteriores o consultas de soporte general.`,
+        content: `¡Hola ${currentUser.username}! 👋 Soy **Bita**, tu asistente inteligente.\n\nPuedo ayudarte con varias cosas:\n1. **Registrar incidentes rápido**: Escribe un reporte en lenguaje natural (ej: *"Caída de Claro por 40 min hoy a las 10 am en Banca Móvil por falla de fibra. Se solucionó reiniciando el enrutador"*).\n2. **Asesoría técnica**: Pregúntame sobre soluciones anteriores o consultas de soporte general.\n3. **Lo que necesites**: Conversemos sobre tecnología, dudas de la app o lo que se te ocurra.`,
         incident_detected: false,
         extracted_data: null
       }
@@ -58,11 +80,12 @@ const AIChatWidget = () => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isLoading]);
 
-  const handleSend = async (e) => {
-    e.preventDefault();
-    if (!inputValue.trim() || isLoading) return;
+  const handleSend = async (e, promptText) => {
+    if (e) e.preventDefault();
+    const text = promptText || inputValue.trim();
+    if (!text || isLoading) return;
 
-    const userMessageText = inputValue.trim();
+    const userMessageText = text;
     setInputValue('');
 
     // Agregar mensaje del usuario a la lista
@@ -87,9 +110,10 @@ const AIChatWidget = () => {
       }]);
     } catch (err) {
       console.error(err);
+      const errorDetail = err.response?.data?.detail || err.message || 'Error desconocido';
       setMessages(prev => [...prev, {
         role: 'model',
-        content: "⚠️ Lo siento, ocurrió un error al comunicarme con el servidor. Por favor, asegúrate de que el backend esté ejecutándose y que tengas configurada la variable `GEMINI_API_KEY`."
+        content: `⚠️ Error: ${errorDetail}`
       }]);
     } finally {
       setIsLoading(false);
@@ -114,7 +138,7 @@ const AIChatWidget = () => {
       });
     } catch (err) {
       console.error(err);
-      alert("Error al registrar el incidente en la base de datos.");
+      toast.error("Error al registrar el incidente en la base de datos.");
     } finally {
       setIsRegistering(false);
     }
@@ -139,11 +163,12 @@ const AIChatWidget = () => {
   const getNombreCategoria = (id) => catalogos.categorias.find(c => c.id === id)?.nombre || `ID: ${id}`;
   const getNombreProducto = (id) => catalogos.productos.find(p => p.id === id)?.nombre || `ID: ${id}`;
 
-  // El asistente solo se muestra para administradores y técnicos (analistas), no para clientes
+  if (location.pathname === '/login' || !flags.chat_ia) return null;
   if (!currentUser.token || currentUser.rol === 'cliente') return null;
 
   return (
     <>
+      <style>{CHAT_DARK_STYLES}</style>
       {/* Botón Flotante */}
       <button
         onClick={() => setIsOpen(!isOpen)}
@@ -155,7 +180,7 @@ const AIChatWidget = () => {
 
       {/* Ventana de Chat */}
       {isOpen && (
-        <div className="fixed bottom-24 right-6 z-50 w-96 h-[550px] bg-white rounded-2xl shadow-2xl border border-gray-100 flex flex-col overflow-hidden transition-all duration-300 animate-in slide-in-from-bottom-5">
+        <div className="chat-window fixed bottom-24 right-6 z-50 w-96 h-[550px] bg-white rounded-2xl shadow-2xl border border-gray-100 flex flex-col overflow-hidden transition-all duration-300 animate-in slide-in-from-bottom-5">
           
           {/* Cabecera */}
           <div className="bg-gradient-to-r from-violet-600 to-fuchsia-600 p-4 text-white flex justify-between items-center shadow-md">
@@ -164,11 +189,11 @@ const AIChatWidget = () => {
                 <Sparkles size={20} className="text-amber-300 animate-pulse" />
               </div>
               <div>
-                <h3 className="font-bold text-sm tracking-wide">Asesor GDO Inteligente</h3>
-                <span className="text-[10px] text-white/80 font-semibold uppercase tracking-widest flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-ping"></span>
-                  Gemini AI Activo
-                </span>
+                <h3 className="font-bold text-sm tracking-wide">Bita — Asistente IA</h3>
+                  <span className="text-[10px] text-white/80 font-semibold uppercase tracking-widest flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-ping"></span>
+                    IA Activo
+                  </span>
               </div>
             </div>
             <button 
@@ -180,7 +205,7 @@ const AIChatWidget = () => {
           </div>
 
           {/* Cuerpo de Mensajes */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-gray-50/50">
+          <div className="chat-msgs flex-1 overflow-y-auto p-4 space-y-4 bg-gray-50/50">
             {messages.map((msg, idx) => (
               <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
                 {/* Cabecera de Mensaje */}
@@ -188,24 +213,58 @@ const AIChatWidget = () => {
                   {msg.role === 'user' ? (
                     <>Tú <User size={10} /></>
                   ) : (
-                    <><Bot size={10} className="text-violet-600" /> Asesor IA</>
+                    <><Bot size={10} className="text-violet-600" /> Bita</>
                   )}
                 </span>
 
                 {/* Burbuja */}
                 <div 
-                  className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-xs shadow-sm font-normal leading-relaxed whitespace-pre-line ${
+                  className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-xs shadow-sm font-normal leading-relaxed ${
                     msg.role === 'user' 
-                      ? 'bg-violet-600 text-white rounded-tr-none' 
-                      : 'bg-white text-gray-800 border border-gray-100 rounded-tl-none'
+                      ? 'chat-msg-user bg-violet-600 text-white rounded-tr-none' 
+                      : 'chat-msg-bot bg-white text-gray-800 border border-gray-100 rounded-tl-none'
                   }`}
                 >
-                  {msg.content}
+                  {msg.role === 'user' ? (
+                    msg.content
+                  ) : (
+                    <ReactMarkdown
+                      components={{
+                        strong: ({ children }) => <strong className="font-bold text-violet-600">{children}</strong>,
+                        ul: ({ children }) => <ul className="list-disc pl-4 space-y-0.5 my-1">{children}</ul>,
+                        ol: ({ children }) => <ol className="list-decimal pl-4 space-y-0.5 my-1">{children}</ol>,
+                        li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+                        p: ({ children }) => <p className="mb-1 last:mb-0 leading-relaxed">{children}</p>,
+                        code: ({ children }) => <code className="bg-gray-100 dark:bg-gray-800 px-1 rounded text-[10px] font-mono">{children}</code>,
+                      }}
+                    >
+                      {msg.content}
+                    </ReactMarkdown>
+                  )}
                 </div>
+
+                {/* Follow-up suggestions after bot response */}
+                {msg.role === 'model' && !msg.incident_detected && idx === messages.length - 1 && idx > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-2">
+                    {[
+                      '¿Cómo registro un incidente?',
+                      'Muéstrame una lista de soluciones',
+                      '¿Qué es Bita?'
+                    ].map(s => (
+                      <button
+                        key={s}
+                        onClick={() => handleSend(null, s)}
+                        className="text-[9px] font-semibold text-violet-600 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-full px-2.5 py-1 transition-colors whitespace-nowrap"
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {/* Tarjeta interactiva de Incidentes Extraídos */}
                 {msg.role === 'model' && msg.incident_detected && msg.extracted_data && (
-                  <div className="mt-3 w-full bg-white border border-gray-150 rounded-xl p-3 shadow-md border-l-4 border-l-violet-500 animate-in fade-in slide-in-from-left-2">
+                  <div className="chat-card mt-3 w-full bg-white border border-gray-150 rounded-xl p-3 shadow-md border-l-4 border-l-violet-500 animate-in fade-in slide-in-from-left-2">
                     <div className="flex items-center gap-1 text-[10px] font-bold text-violet-600 uppercase tracking-wider mb-2">
                       <CheckCircle2 size={12} /> Confirmar Datos Extraídos
                     </div>
@@ -364,11 +423,27 @@ const AIChatWidget = () => {
               </div>
             ))}
 
+            {/* Sugerencias rápidas */}
+            {messages.length <= 1 && !isLoading && (
+              <div className="flex flex-wrap gap-1.5 justify-center mt-2">
+                {SUGGESTED_PROMPTS.map(p => (
+                  <button
+                    key={p.text}
+                    onClick={() => handleSend(null, p.text)}
+                    className="flex items-center gap-1 text-[9px] font-semibold text-violet-600 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-full px-3 py-1.5 transition-colors"
+                  >
+                    <p.icon size={10} />
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Burbuja de Carga */}
             {isLoading && (
               <div className="flex flex-col items-start">
                 <span className="text-[10px] text-gray-400 mb-1 px-1 flex items-center gap-1">
-                  <Bot size={10} className="text-violet-600" /> Asesor IA
+                  <Bot size={10} className="text-violet-600" /> Bita
                 </span>
                 <div className="bg-white text-gray-500 border border-gray-100 rounded-2xl rounded-tl-none px-4 py-3 shadow-sm flex items-center gap-2">
                   <span className="flex space-x-1">
@@ -385,14 +460,14 @@ const AIChatWidget = () => {
           </div>
 
           {/* Formulario de Input */}
-          <form onSubmit={handleSend} className="p-3 bg-white border-t border-gray-100 flex gap-2">
+          <form onSubmit={handleSend} className="chat-input-wrap p-3 bg-white border-t border-gray-100 flex gap-2">
             <input
               type="text"
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               placeholder="Pregunta o describe el incidente..."
               disabled={isLoading || isRegistering}
-              className="flex-1 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-violet-500 focus:ring-1 focus:ring-violet-500 text-gray-800 placeholder-gray-400 disabled:opacity-50"
+              className="chat-input flex-1 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-violet-500 focus:ring-1 focus:ring-violet-500 text-gray-800 placeholder-gray-400 disabled:opacity-50"
             />
             <button
               type="submit"

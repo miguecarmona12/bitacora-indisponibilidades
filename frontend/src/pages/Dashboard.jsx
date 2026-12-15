@@ -1,20 +1,24 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { bitacoraService, authService } from '../services/api';
+import { useFeatureFlags } from '../hooks/useFeatureFlags';
 import {
   BarChart3, TrendingUp, AlertCircle, Clock,
   AppWindow, Server, Activity, Filter, X,
-  Zap, Calendar, ChevronDown, Wifi, FolderTree
+  Zap, Calendar, ChevronDown, Wifi, FolderTree, FileText
 } from 'lucide-react';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
-  ResponsiveContainer, Cell, PieChart, Pie, Legend
+  ResponsiveContainer, Cell, PieChart, Pie, Legend,
+  LineChart, Line, LabelList, ReferenceLine
 } from 'recharts';
 
 /* ─────────────────────────────────────────────────────────
    CONSTANTS
 ───────────────────────────────────────────────────────── */
-const MINUTOS_MES = 43200;
 const PIE_COLORS = ['#7c3aed','#a21caf','#be185d','#c2410c','#b45309','#0e7490','#065f46'];
+const RED_COLORS = ['#7c3aed', '#a21caf', '#be185d', '#c2410c', '#0e7490', '#065f46', '#2563eb', '#b45309'];
+
+const getRedColor = (id) => RED_COLORS[Math.abs(Number(id) || 0) % RED_COLORS.length];
 
 const getDispColor = (d) => {
   if (d >= 99.5) return '#16a34a';
@@ -28,33 +32,26 @@ const getDispMeta = (d) => {
   return           { label: 'Crítico', accent: '#dc2626' };
 };
 
+const getPeriodoMinutos = (selectedMonth, fechaInicio, fechaFin) => {
+  const monthValue = selectedMonth || new Date().toISOString().slice(0, 7);
+  const [year, month] = monthValue.split('-').map(Number);
+  const now = new Date();
+  const isCurrentMonth = monthValue === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const monthStart = new Date(year, month - 1, 1, 0, 0, 0, 0);
+  const monthEnd = (isCurrentMonth && !fechaFin)
+    ? new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
+    : new Date(year, month, 0, 23, 59, 59, 999);
+  const start = fechaInicio ? new Date(`${fechaInicio}T00:00:00`) : monthStart;
+  const end = fechaFin ? new Date(`${fechaFin}T23:59:59.999`) : monthEnd;
+  const minutes = Math.max(1, Math.round((end - start + 1) / 60000));
+  return minutes;
+};
+
 /* ─────────────────────────────────────────────────────────
    STYLES
 ───────────────────────────────────────────────────────── */
 const STYLES = `
   @import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap');
-
-  :root {
-    --violet:      #7c3aed;
-    --violet-mid:  #8b5cf6;
-    --violet-soft: #f5f3ff;
-    --fuchsia:     #a21caf;
-    --surface:     #ffffff;
-    --surface-2:   #fafafa;
-    --surface-3:   #f4f4f5;
-    --border:      #e4e4e7;
-    --text-1:      #09090b;
-    --text-2:      #52525b;
-    --text-3:      #a1a1aa;
-    --shadow-sm:   0 1px 2px rgba(0,0,0,0.05);
-    --shadow-md:   0 4px 16px rgba(0,0,0,0.06), 0 1px 3px rgba(0,0,0,0.04);
-    --shadow-lg:   0 20px 40px rgba(0,0,0,0.08), 0 4px 12px rgba(0,0,0,0.05);
-    --radius-sm:   6px;
-    --radius-md:   10px;
-    --radius-lg:   14px;
-    --radius-xl:   18px;
-    --radius-2xl:  24px;
-  }
 
   .d-root * { font-family: 'Geist', sans-serif; box-sizing: border-box; -webkit-font-smoothing: antialiased; }
   .d-mono   { font-family: 'Geist Mono', monospace !important; }
@@ -211,6 +208,34 @@ const STYLES = `
     position: relative; align-self: flex-start;
   }
   .d-filter-btn:hover { box-shadow: var(--shadow-md); border-color: #d4d4d8; }
+
+  @media print {
+    :root, .d-root {
+      --surface: #ffffff !important;
+      --surface-2: #fafafa !important;
+      --surface-3: #f4f4f5 !important;
+      --border: #d4d4d8 !important;
+      --text-1: #09090b !important;
+      --text-2: #52525b !important;
+      --text-3: #71717a !important;
+    }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; box-shadow: none !important; }
+    body { background: white !important; }
+    .d-filter-btn, .d-filter-panel, .d-clear-btn, nav, .navbar, .nav-root { display: none !important; }
+    .print-hidden { display: none !important; }
+    .d-root { padding-top: 16px !important; }
+    .d-fadeup { animation: none !important; }
+    .d-kpi, .d-chart-card { break-inside: avoid; box-shadow: none !important; }
+    .d-table-card { box-shadow: none !important; overflow: visible !important; }
+    .d-table-card tr { break-inside: avoid; }
+    .d-table-scroll { overflow: visible !important; max-height: none !important; }
+    .d-table thead th { position: static !important; }
+    .d-table td { white-space: normal !important; }
+    .d-kpi-value { background: none !important; -webkit-text-fill-color: var(--text-1) !important; }
+    .charts-grid { grid-template-columns: repeat(2, 1fr); }
+    .recharts-responsive-container > div { width: 100% !important; display: flex; }
+    .d-tooltip { display: none; }
+  }
   .d-filter-active-dot {
     width: 6px; height: 6px; border-radius: 50%;
     background: var(--fuchsia);
@@ -384,6 +409,10 @@ const STYLES = `
     font-size: 10px !important;
     font-weight: 600 !important;
   }
+
+  .dark .d-select option { background: #1a1a2e; color: var(--text-1); }
+  .dark .d-clear-btn { color: #fca5a5; background: #2e0e0e; border-color: #450a0a; }
+  .dark .d-clear-btn:hover { background: #3f0f0f; border-color: #7f1d1d; }
 `;
 
 /* ─────────────────────────────────────────────────────────
@@ -412,9 +441,12 @@ const useCountUp = (target, duration = 550) => {
 /* ─────────────────────────────────────────────────────────
    SUB-COMPONENTS
 ───────────────────────────────────────────────────────── */
-const AnimatedValue = ({ value }) => <>{useCountUp(value)}</>;
+const AnimatedValue = ({ value, formatter }) => {
+  const v = useCountUp(value);
+  return <>{formatter ? formatter(v) : v}</>;
+};
 
-const KpiCard = ({ icon: Icon, label, value, sub, gradFrom, gradTo, delay = 0 }) => (
+const KpiCard = ({ icon: Icon, label, value, sub, gradFrom, gradTo, delay = 0, formatter }) => (
   <div className="d-kpi d-fadeup" style={{ animationDelay: `${delay}ms` }}>
     <div className="d-kpi-icon" style={{ background: `linear-gradient(135deg, ${gradFrom}, ${gradTo})` }}>
       <Icon size={16} color="#fff" strokeWidth={2.2} />
@@ -422,7 +454,7 @@ const KpiCard = ({ icon: Icon, label, value, sub, gradFrom, gradTo, delay = 0 })
     <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
       <p className="d-kpi-label">{label}</p>
       <p className="d-kpi-value" style={{ backgroundImage: `linear-gradient(135deg, ${gradFrom}, ${gradTo})` }}>
-        <AnimatedValue value={value} />
+        <AnimatedValue value={value} formatter={formatter} />
       </p>
       {sub && <p className="d-kpi-sub">{sub}</p>}
     </div>
@@ -457,12 +489,18 @@ const CustomTooltip = ({ active, payload, label }) => {
       <p className="d-tooltip-title">{label}</p>
       <div className="d-tooltip-row">
         <span>Disponibilidad</span>
-        <strong style={{ color: meta.accent }}>{payload[0].value}%</strong>
+        <strong style={{ color: meta.accent }}>{Number(payload[0].value).toFixed(2)}%</strong>
       </div>
       <div className="d-tooltip-row">
         <span>Caída</span>
         <strong style={{ color: '#dc2626' }}>{payload[0].payload.inactividad} min</strong>
       </div>
+      {payload[0].payload.minutosHabiles && (
+        <div className="d-tooltip-row">
+          <span>Periodo</span>
+          <strong style={{ color: 'var(--text-2)' }}>{payload[0].payload.minutosHabiles} min</strong>
+        </div>
+      )}
     </div>
   );
 };
@@ -473,6 +511,19 @@ const CustomPieTooltip = ({ active, payload }) => {
     <div className="d-tooltip">
       <p className="d-tooltip-title">{payload[0].name}</p>
       <strong style={{ color: '#dc2626', fontSize: 12 }}>{payload[0].value} min caída</strong>
+    </div>
+  );
+};
+
+const LineTooltip = ({ active, payload, label, unit }) => {
+  if (!active || !payload?.length) return null;
+  return (
+    <div className="d-tooltip">
+      <p className="d-tooltip-title">{label}</p>
+      <div className="d-tooltip-row">
+        <span>{payload[0].name || 'Valor'}</span>
+        <strong style={{ color: 'var(--violet)' }}>{payload[0].value}{unit}</strong>
+      </div>
     </div>
   );
 };
@@ -502,57 +553,70 @@ const Dashboard = () => {
   const [categorias,   setCategorias]   = useState([]);
   const [productos,    setProductos]    = useState([]);
   const [loading,      setLoading]      = useState(true);
+  const [error,        setError]        = useState(null);
   const [filtroOpen,   setFiltroOpen]   = useState(false);
 
   const currentUser   = authService.getCurrentUser();
   const empresaFijada = currentUser.rol === 'cliente' ? parseInt(currentUser.empresa_id) : null;
+  const flags = useFeatureFlags();
 
   const [filtroEmpresa,    setFiltroEmpresa]    = useState('');
   const [filtroAplicacion, setFiltroAplicacion] = useState('');
   const [filtroCategoria,  setFiltroCategoria]  = useState('');
   const [filtroProducto,   setFiltroProducto]   = useState('');
-  const [fechaInicio,      setFechaInicio]      = useState('');
-  const [fechaFin,         setFechaFin]         = useState('');
+  const [filtroAfectacion, setFiltroAfectacion] = useState('');
+  const [fechaInicio, setFechaInicio]      = useState('');
+  const [fechaFin,    setFechaFin]         = useState('');
+  const getCurrentMonth = () => new Date().toISOString().slice(0, 7);
+  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonth());
 
-  const hayFiltros = filtroEmpresa || filtroAplicacion || filtroCategoria || filtroProducto || fechaInicio || fechaFin;
+  const hayFiltros = filtroEmpresa || filtroAplicacion || filtroCategoria || filtroProducto || filtroAfectacion || fechaInicio || fechaFin || selectedMonth !== getCurrentMonth();
 
   useEffect(() => {
     (async () => {
       try {
         setLoading(true);
+        const empresaId = empresaFijada ?? (filtroEmpresa ? parseInt(filtroEmpresa) : null);
         const [i, e, a, c, p] = await Promise.all([
           bitacoraService.getIncidentes(),
           bitacoraService.getEmpresas(),
-          bitacoraService.getAplicaciones(),
+          bitacoraService.getAplicaciones(empresaId),
           bitacoraService.getCategorias(),
           bitacoraService.getProductos(),
         ]);
         setIncidentes(i); setEmpresas(e); setAplicaciones(a); setCategorias(c); setProductos(p);
-      } catch (err) { console.error(err); }
+      } catch (err) { setError(err.response?.data?.detail || 'Error al cargar datos'); }
       finally { setLoading(false); }
     })();
-  }, []);
+  }, [empresaFijada, filtroEmpresa]);
 
-  const { stats, chartDataApps, chartDataCats, chartDataProds, incidentesFiltrados } = useMemo(() => {
+  const { stats, chartDataApps, chartDataCats, chartDataProds, monthlyTrend, topEmpresas, mttrTrend, disponibilidadRedes, promedioRedes, incidentesFiltrados } = useMemo(() => {
     const df = incidentes.filter(inc => {
       const ea = empresaFijada ?? (filtroEmpresa ? parseInt(filtroEmpresa) : null);
       if (ea && inc.empresa_id !== ea) return false;
       if (filtroAplicacion && inc.aplicacion_id !== parseInt(filtroAplicacion)) return false;
       if (filtroCategoria  && inc.categoria_id  !== parseInt(filtroCategoria))  return false;
       if (filtroProducto   && inc.producto_id   !== parseInt(filtroProducto))   return false;
+      if (filtroAfectacion && inc.tipo_afectacion !== filtroAfectacion)         return false;
       if (fechaInicio && new Date(inc.fecha_inicio) < new Date(fechaInicio))    return false;
       if (fechaFin) {
         const end = new Date(fechaFin); end.setHours(23, 59, 59, 999);
         if (new Date(inc.fecha_inicio) > end) return false;
       }
+      if (!fechaInicio && !fechaFin && selectedMonth && inc.fecha_inicio?.slice(0, 7) !== selectedMonth) return false;
       return true;
     });
 
     const totalTiempo = Math.round(df.reduce((s, i) => s + i.duracion_minutos, 0) * 10) / 10;
+    const tiempoApps = Math.round(df.filter(i => i.aplicacion_id).reduce((s, i) => s + i.duracion_minutos, 0) * 10) / 10;
+    const tiempoProds = Math.round(df.filter(i => i.producto_id).reduce((s, i) => s + i.duracion_minutos, 0) * 10) / 10;
+    const minutosHabilesPeriodo = getPeriodoMinutos(selectedMonth, fechaInicio, fechaFin);
     const prodAfect   = new Set(df.filter(i => i.producto_id).map(i => i.producto_id)).size;
     const appAfect    = new Set(df.filter(i => i.aplicacion_id).map(i => i.aplicacion_id)).size;
+    const empAfect    = new Set(df.filter(i => i.empresa_id).map(i => i.empresa_id)).size;
 
-    const appsG = empresaFijada ? aplicaciones.filter(a => a.empresas?.some(e => e.id === empresaFijada)) : aplicaciones;
+    const appsG = empresaFijada ? aplicaciones.filter(a => a.empresas?.some(e => e.id === empresaFijada)) :
+      (filtroEmpresa ? aplicaciones.filter(a => a.empresas?.some(e => e.id === parseInt(filtroEmpresa))) : aplicaciones);
     const catsG = empresaFijada ? categorias.filter(c => df.some(i => i.categoria_id === c.id)) : categorias;
     const prodsG = empresaFijada ? productos.filter(p => df.some(i => i.producto_id === p.id)) : productos;
 
@@ -569,30 +633,322 @@ const Dashboard = () => {
     const fmt = (map, catalog, key) => Object.keys(map).map(id => {
       const info = catalog.find(x => x.id === parseInt(id));
       const down = Math.round(map[id] * 10) / 10;
-      const disp = parseFloat(((MINUTOS_MES - down) / MINUTOS_MES * 100).toFixed(3));
-      return { nombre: info?.nombre ?? `${key} ${id}`, disponibilidad: disp, inactividad: down };
+      const disp = Math.max(0, parseFloat(((minutosHabilesPeriodo - down) / minutosHabilesPeriodo * 100).toFixed(2)));
+      return { nombre: info?.nombre ?? `${key} ${id}`, disponibilidad: disp, inactividad: down, minutosHabiles: minutosHabilesPeriodo };
     });
 
+    const monthsMap = {};
+    df.forEach(inc => {
+      const m = inc.fecha_inicio?.slice(0, 7);
+      if (m) monthsMap[m] = (monthsMap[m] || 0) + 1;
+    });
+    const monthlyTrend = Object.entries(monthsMap)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([mes, count]) => ({ mes, incidentes: count }));
+
+    const empMap = {};
+    df.forEach(inc => {
+      if (inc.empresa_id) {
+        empMap[inc.empresa_id] = (empMap[inc.empresa_id] || 0) + inc.duracion_minutos;
+      }
+    });
+    const topEmpresas = Object.entries(empMap)
+      .map(([id, minutos]) => ({ id: parseInt(id), nombre: empresas.find(e => e.id === parseInt(id))?.nombre || `Red ${id}`, minutos: Math.round(minutos * 10) / 10 }))
+      .sort((a, b) => b.minutos - a.minutos)
+      .slice(0, 5);
+
+    const redesBase = empresaFijada
+      ? empresas.filter(e => e.id === empresaFijada)
+      : filtroEmpresa
+        ? empresas.filter(e => e.id === parseInt(filtroEmpresa))
+        : empresas;
+    const minutosAppsPorRed = {};
+    const appsPorRed = {};
+    redesBase.forEach(e => { minutosAppsPorRed[e.id] = 0; appsPorRed[e.id] = 0; });
+    df.forEach(inc => {
+      if (inc.empresa_id && inc.aplicacion_id) {
+        minutosAppsPorRed[inc.empresa_id] = (minutosAppsPorRed[inc.empresa_id] ?? 0) + inc.duracion_minutos;
+      }
+    });
+    redesBase.forEach(e => {
+      appsPorRed[e.id] = aplicaciones.filter(a => a.empresas?.some(x => x.id === e.id)).length;
+    });
+    const disponibilidadRedes = redesBase
+      .map(e => {
+        const numApps = appsPorRed[e.id] || 0;
+        const minutosAppsTotal = numApps * minutosHabilesPeriodo;
+        const inactividad = Math.round((minutosAppsPorRed[e.id] || 0) * 10) / 10;
+        const disponibilidad = numApps === 0
+          ? 100
+          : Math.max(0, parseFloat((((minutosAppsTotal - inactividad) / minutosAppsTotal) * 100).toFixed(2)));
+        return {
+          id: e.id,
+          nombre: e.nombre,
+          disponibilidad,
+          inactividad,
+          minutosHabiles: minutosAppsTotal,
+          color: getRedColor(e.id),
+        };
+      })
+      .sort((a, b) => a.disponibilidad - b.disponibilidad);
+    const promedioRedes = disponibilidadRedes.length
+      ? parseFloat((disponibilidadRedes.reduce((s, e) => s + e.disponibilidad, 0) / disponibilidadRedes.length).toFixed(2))
+      : 0;
+
+    const mttrMap = {};
+    df.forEach(inc => {
+      const m = inc.fecha_inicio?.slice(0, 7);
+      if (m && inc.duracion_minutos) {
+        if (!mttrMap[m]) mttrMap[m] = { total: 0, count: 0 };
+        mttrMap[m].total += inc.duracion_minutos;
+        mttrMap[m].count += 1;
+      }
+    });
+    const mttrTrend = Object.entries(mttrMap)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([mes, data]) => ({ mes, mttr: Math.round((data.total / data.count) * 10) / 10 }));
+
     return {
-      stats: { totalIncidentes: df.length, tiempoInactividad: totalTiempo, productosAfectados: prodAfect, aplicacionesAfectadas: appAfect },
+      stats: { totalIncidentes: df.length, tiempoInactividad: totalTiempo, tiempoApps, tiempoProds, productosAfectados: prodAfect, aplicacionesAfectadas: appAfect, redesAfectadas: empAfect },
       chartDataApps:  fmt(mapApp,  appsG,  'App').sort((a, b) => a.disponibilidad - b.disponibilidad),
       chartDataCats:  fmt(mapCat,  catsG,  'Cat').sort((a, b) => a.disponibilidad - b.disponibilidad),
       chartDataProds: fmt(mapProd, prodsG, 'Prod').filter(p => p.inactividad > 0).sort((a, b) => b.inactividad - a.inactividad),
+      monthlyTrend, topEmpresas, mttrTrend, disponibilidadRedes, promedioRedes,
       incidentesFiltrados: df,
     };
-  }, [incidentes, empresaFijada, filtroEmpresa, filtroAplicacion, filtroCategoria, filtroProducto, fechaInicio, fechaFin, aplicaciones, categorias, productos]);
+  }, [incidentes, empresaFijada, filtroEmpresa, filtroAplicacion, filtroCategoria, filtroProducto, filtroAfectacion, fechaInicio, fechaFin, selectedMonth, aplicaciones, categorias, productos, empresas]);
 
-  const aplicacionesFiltradas = empresaFijada ? aplicaciones.filter(a => a.empresas?.some(e => e.id === empresaFijada)) : aplicaciones;
+  const aplicacionesFiltradas = empresaFijada ? aplicaciones.filter(a => a.empresas?.some(e => e.id === empresaFijada)) : 
+    (filtroEmpresa ? aplicaciones.filter(a => a.empresas?.some(e => e.id === parseInt(filtroEmpresa))) : aplicaciones);
   const categoriasFiltradas   = empresaFijada ? categorias.filter(c => incidentesFiltrados.some(i => i.categoria_id === c.id)) : categorias;
   const productosFiltrados    = empresaFijada ? productos.filter(p => incidentesFiltrados.some(i => i.producto_id === p.id)) : productos;
-  const limpiarFiltros = () => { setFiltroEmpresa(''); setFiltroAplicacion(''); setFiltroCategoria(''); setFiltroProducto(''); setFechaInicio(''); setFechaFin(''); };
+  const limpiarFiltros = () => { setFiltroEmpresa(''); setFiltroAplicacion(''); setFiltroCategoria(''); setFiltroProducto(''); setFiltroAfectacion(''); setFechaInicio(''); setFechaFin(''); setSelectedMonth(getCurrentMonth()); };
+
+  const [selectedDashboards, setSelectedDashboards] = useState([
+    'disponibilidadGeneral',
+    'disponibilidadPorRed',
+    'incidentesPorCategoria',
+    'incidentesPorProducto',
+    'registroIncidentes'
+  ]);
+  const [showDashboardSelector, setShowDashboardSelector] = useState(false);
+
+  const allDashboards = [
+    { id: 'disponibilidadGeneral', name: 'Disponibilidad General' },
+    { id: 'disponibilidadPorRed', name: 'Disponibilidad por Red' },
+    { id: 'incidentesPorCategoria', name: 'Incidentes por Categoría' },
+    { id: 'incidentesPorProducto', name: 'Incidentes por Producto' },
+    { id: 'tendenciaMensual', name: 'Tendencia Mensual · Incidentes' },
+    { id: 'top5Redes', name: 'Top 5 · Redes con más caídas' },
+    { id: 'mttr', name: 'MTTR · Tiempo Promedio de Resolución' },
+    { id: 'registroIncidentes', name: 'Registro de Incidentes' }
+  ];
+
+  const exportPDF = () => {
+    setShowDashboardSelector(true);
+  };
+
+  const handlePrint = () => {
+    setShowDashboardSelector(false);
+    
+    // Apply print styles for selected dashboards
+    const dashboardElements = document.querySelectorAll('[data-dashboard-id]');
+    dashboardElements.forEach(el => {
+      const dashboardId = el.getAttribute('data-dashboard-id');
+      if (selectedDashboards.includes(dashboardId)) {
+        el.classList.add('print-visible');
+        el.classList.remove('print-hidden');
+      } else {
+        el.classList.add('print-hidden');
+        el.classList.remove('print-visible');
+      }
+    });
+
+    setTimeout(() => window.print(), 100);
+    
+    // Restore original state after printing
+    setTimeout(() => {
+      dashboardElements.forEach(el => {
+        el.classList.remove('print-visible', 'print-hidden');
+      });
+    }, 500);
+  };
+
+  const handleDashboardToggle = (dashboardId) => {
+    setSelectedDashboards(prev => 
+      prev.includes(dashboardId)
+        ? prev.filter(id => id !== dashboardId)
+        : [...prev, dashboardId]
+    );
+  };
+
+  const handleSelectAll = () => {
+    setSelectedDashboards(allDashboards.map(d => d.id));
+  };
+
+  const handleDeselectAll = () => {
+    setSelectedDashboards([]);
+  };
 
   const axisStyle = { fill: '#a1a1aa', fontSize: 9, fontWeight: 700, fontFamily: 'Geist, sans-serif' };
 
   /* ── RENDER ── */
   return (
-    <div className="d-root d-bg pt-20 px-4 pb-16">
+    <div className="d-root d-bg pt-20 px-4 pb-16" id="dashboard-root">
       <style>{STYLES}</style>
+
+      {/* Dashboard Selection Modal */}
+      {showDashboardSelector && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: 'rgba(0, 0, 0, 0.5)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 9999
+        }}>
+          <div style={{
+            backgroundColor: '#1a1a1a',
+            borderRadius: '12px',
+            padding: '24px',
+            width: '90%',
+            maxWidth: '500px',
+            maxHeight: '80vh',
+            overflowY: 'auto'
+          }}>
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: '20px'
+            }}>
+              <h3 style={{ margin: 0, color: '#fff' }}>Seleccionar Dashboards para PDF</h3>
+              <button
+                onClick={() => setShowDashboardSelector(false)}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#a1a1aa',
+                  fontSize: '20px',
+                  cursor: 'pointer'
+                }}
+              >
+                ×
+              </button>
+            </div>
+            
+            <div style={{ marginBottom: '20px' }}>
+              <div style={{
+                display: 'flex',
+                gap: '10px',
+                marginBottom: '15px'
+              }}>
+                <button
+                  onClick={handleSelectAll}
+                  style={{
+                    padding: '8px 16px',
+                    backgroundColor: '#3f3f46',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '6px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Seleccionar todos
+                </button>
+                <button
+                  onClick={handleDeselectAll}
+                  style={{
+                    padding: '8px 16px',
+                    backgroundColor: '#3f3f46',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '6px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Deseleccionar todos
+                </button>
+              </div>
+              
+              <div style={{
+                display: 'grid',
+                gap: '12px'
+              }}>
+                {allDashboards.map(dashboard => (
+                  <div key={dashboard.id} style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    padding: '12px',
+                    backgroundColor: '#27272a',
+                    borderRadius: '8px'
+                  }}>
+                    <input
+                      type="checkbox"
+                      id={`dashboard-${dashboard.id}`}
+                      checked={selectedDashboards.includes(dashboard.id)}
+                      onChange={() => handleDashboardToggle(dashboard.id)}
+                      style={{
+                        marginRight: '12px',
+                        width: '18px',
+                        height: '18px',
+                        cursor: 'pointer'
+                      }}
+                    />
+                    <label
+                      htmlFor={`dashboard-${dashboard.id}`}
+                      style={{
+                        color: '#fff',
+                        cursor: 'pointer',
+                        flex: 1
+                      }}
+                    >
+                      {dashboard.name}
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
+            
+            <div style={{
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: '12px'
+            }}>
+              <button
+                onClick={() => setShowDashboardSelector(false)}
+                style={{
+                  padding: '10px 20px',
+                  backgroundColor: 'transparent',
+                  color: '#a1a1aa',
+                  border: '1px solid #3f3f46',
+                  borderRadius: '6px',
+                  cursor: 'pointer'
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={handlePrint}
+                style={{
+                  padding: '10px 20px',
+                  backgroundColor: '#3b82f6',
+                  color: '#fff',
+                  border: 'none',
+                  borderRadius: '6px',
+                  cursor: 'pointer'
+                }}
+              >
+                Generar PDF
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div style={{ maxWidth: 1320, margin: '0 auto' }}>
 
@@ -621,12 +977,18 @@ const Dashboard = () => {
             </p>
           </div>
 
-          <button className="d-filter-btn" onClick={() => setFiltroOpen(o => !o)}>
-            <Filter size={13} />
-            Filtros
-            {hayFiltros && <span className="d-filter-active-dot" />}
-            <ChevronDown size={11} style={{ transform: filtroOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }} />
-          </button>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <button className="d-filter-btn" onClick={exportPDF}>
+              <FileText size={13} />
+              PDF
+            </button>
+            <button className="d-filter-btn" onClick={() => setFiltroOpen(o => !o)}>
+              <Filter size={13} />
+              Filtros
+              {hayFiltros && <span className="d-filter-active-dot" />}
+              <ChevronDown size={11} style={{ transform: filtroOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }} />
+            </button>
+          </div>
         </div>
 
         {/* ── Filter Panel ── */}
@@ -634,7 +996,12 @@ const Dashboard = () => {
           <div className="d-filter-panel">
             <div className="d-filter-inner">
               <div className="d-filter-group">
-                <span className="d-filter-label"><Calendar size={9} />Fechas</span>
+                <span className="d-filter-label"><Calendar size={9} />Mes</span>
+                <input type="month" className="d-date-input" value={selectedMonth} onChange={e => setSelectedMonth(e.target.value)} style={{ width: '100%' }} />
+              </div>
+              <div className="d-filter-sep" />
+              <div className="d-filter-group">
+                <span className="d-filter-label"><Calendar size={9} />Rango fechas</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <input type="date" className="d-date-input" value={fechaInicio} onChange={e => setFechaInicio(e.target.value)} />
                   <span style={{ fontSize: 12, color: 'var(--text-3)', fontWeight: 700 }}>—</span>
@@ -678,6 +1045,15 @@ const Dashboard = () => {
                 </FilterSelect>
               </div>
 
+              <div className="d-filter-group">
+                <span className="d-filter-label"><Zap size={9} />Afectación</span>
+                <FilterSelect value={filtroAfectacion} onChange={e => setFiltroAfectacion(e.target.value)}>
+                  <option value="">Todas</option>
+                  <option value="Caída Total">Caída Total</option>
+                  <option value="Intermitencia">Intermitencia</option>
+                </FilterSelect>
+              </div>
+
               {hayFiltros && (
                 <button className="d-clear-btn" onClick={limpiarFiltros}>
                   <X size={10} />Limpiar
@@ -687,7 +1063,16 @@ const Dashboard = () => {
           </div>
         )}
 
-        {loading ? (
+        {error ? (
+          <div style={{ padding: 40, textAlign: 'center' }}>
+            <AlertCircle size={32} style={{ color: 'var(--red)', marginBottom: 12 }} />
+            <p style={{ fontWeight: 700, color: 'var(--text-1)', marginBottom: 4 }}>Error al cargar</p>
+            <p style={{ fontSize: 13, color: 'var(--text-3)' }}>{error}</p>
+            <button onClick={() => window.location.reload()} style={{ marginTop: 16, padding: '8px 20px', background: 'var(--violet)', color: 'white', border: 'none', borderRadius: 'var(--radius-md)', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}>
+              Reintentar
+            </button>
+          </div>
+        ) : loading ? (
           <div className="d-loading">
             <div className="d-spinner" />
             <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.16em', textTransform: 'uppercase', color: 'var(--text-3)' }}>
@@ -697,11 +1082,39 @@ const Dashboard = () => {
         ) : (
           <>
             {/* ── KPI Grid ── */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(210px,1fr))', gap: 14, marginBottom: 20 }}>
-              <KpiCard icon={AlertCircle} label="Total Caídas"       value={stats.totalIncidentes}      sub="incidentes registrados"   gradFrom="#dc2626" gradTo="#f87171" delay={0}   />
-              <KpiCard icon={Clock}       label="Mins. Inactividad"  value={stats.tiempoInactividad}    sub="tiempo total acumulado"   gradFrom="#d97706" gradTo="#fbbf24" delay={60}  />
-              <KpiCard icon={AppWindow}   label="Apps Afectadas"     value={stats.aplicacionesAfectadas} sub="con al menos 1 caída"    gradFrom="#7c3aed" gradTo="#8b5cf6" delay={120} />
-              <KpiCard icon={Server}      label="Prods. Afectados"   value={stats.productosAfectados}   sub="con al menos 1 caída"     gradFrom="#a21caf" gradTo="#c026d3" delay={180} />
+            <div data-dashboard-id="disponibilidadGeneral" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(140px,1fr))', gap: 12, marginBottom: 20 }}>
+              <KpiCard icon={AlertCircle} label="Total Caídas"        value={stats.totalIncidentes}        sub="incidentes registrados"    gradFrom="#dc2626" gradTo="#f87171" delay={0}   />
+              <KpiCard icon={AppWindow}   label="Apps Afectadas"      value={stats.aplicacionesAfectadas}  sub="con al menos 1 caída"     gradFrom="#7c3aed" gradTo="#8b5cf6" delay={60}  />
+              <KpiCard icon={AppWindow}   label="Inactividad · Apps"  value={Math.round(stats.tiempoApps)} sub="min en aplicaciones"      gradFrom="#d97706" gradTo="#fbbf24" delay={90}  formatter={v => Math.round(v).toLocaleString('es-CO')} />
+              <KpiCard icon={Server}      label="Prods. Afectados"    value={stats.productosAfectados}     sub="con al menos 1 caída"     gradFrom="#be185d" gradTo="#f43f5e" delay={120} />
+              <KpiCard icon={Server}      label="Inactividad · Prods" value={Math.round(stats.tiempoProds)} sub="min en productos"         gradFrom="#a21caf" gradTo="#c026d3" delay={180} formatter={v => Math.round(v).toLocaleString('es-CO')} />
+              <KpiCard icon={Wifi}        label="Redes Afectadas"     value={stats.redesAfectadas}         sub="con al menos 1 caída"     gradFrom="#047857" gradTo="#34d399" delay={240} />
+            </div>
+
+            {/* ── Disponibilidad General por Red ── */}
+            <div data-dashboard-id="disponibilidadPorRed" className="d-chart-card d-fadeup" style={{ animationDelay: '110ms', marginBottom: 20 }}>
+              <SectionTitle icon={Wifi} title="Disponibilidad General · Redes" iconColor="#0e7490" />
+              <p style={{ fontSize: 10, color: 'var(--text-3)', fontWeight: 600, marginTop: -6 }}>
+                Promedio de la disponibilidad de las aplicaciones de cada red. La línea punteada marca el promedio entre redes. Cada red conserva su color en las gráficas.
+              </p>
+              {disponibilidadRedes.length === 0 ? <EmptyChart green /> : (
+                <div style={{ width: '100%', height: 300 }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={disponibilidadRedes} margin={{ top: 20, right: 14, left: -20, bottom: 42 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
+                      <XAxis dataKey="nombre" axisLine={false} tickLine={false} tick={{ ...axisStyle, fontSize: 10 }} angle={-25} textAnchor="end" interval={0} />
+                      <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ ...axisStyle, fill: '#d4d4d8' }} tickFormatter={v => `${v}%`} />
+                      <Tooltip content={<CustomTooltip />} cursor={{ fill: 'var(--surface-2)' }} />
+                      <ReferenceLine y={promedioRedes} stroke="#71717a" strokeDasharray="6 4" strokeWidth={1.5}
+                        label={{ value: `Promedio ${promedioRedes}%`, position: 'insideTopRight', fill: '#71717a', fontSize: 10, fontWeight: 700 }} />
+                      <Bar isAnimationActive={false} dataKey="disponibilidad" radius={[5, 5, 0, 0]} barSize={26}>
+                        {disponibilidadRedes.map((e) => <Cell key={e.id} fill={e.color} />)}
+                        <LabelList dataKey="disponibilidad" position="top" fill="#52525b" fontSize={10} fontWeight="bold" formatter={(value) => `${Number(value).toFixed(2)}%`} />
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
             </div>
 
             {/* ── Charts Grid ── */}
@@ -714,7 +1127,7 @@ const Dashboard = () => {
                 {chartDataApps.length === 0 ? <EmptyChart /> : (
                   <div style={{ width: '100%', height: 250 }}>
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={chartDataApps} margin={{ top: 10, right: 10, left: -20, bottom: 40 }}>
+                      <BarChart data={chartDataApps} margin={{ top: 20, right: 10, left: -20, bottom: 40 }}>
                         <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
                         <XAxis 
                           dataKey="nombre" 
@@ -727,8 +1140,9 @@ const Dashboard = () => {
                         />
                         <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ ...axisStyle, fill: '#d4d4d8' }} tickFormatter={v => `${v}%`} />
                         <Tooltip content={<CustomTooltip />} cursor={{ fill: 'var(--surface-2)', radius: 6 }} />
-                        <Bar dataKey="disponibilidad" radius={[5, 5, 0, 0]} barSize={20}>
+                        <Bar isAnimationActive={false} dataKey="disponibilidad" radius={[5, 5, 0, 0]} barSize={20}>
                           {chartDataApps.map((e, i) => <Cell key={i} fill={getDispColor(e.disponibilidad)} />)}
+                          <LabelList dataKey="disponibilidad" position="top" fill="#52525b" fontSize={10} fontWeight="bold" formatter={(value) => `${Number(value).toFixed(2)}%`} />
                         </Bar>
                       </BarChart>
                     </ResponsiveContainer>
@@ -737,19 +1151,20 @@ const Dashboard = () => {
               </div>
 
               {/* Card 2: Categorías (Igual que la anterior) */}
-              <div className="d-chart-card d-fadeup" style={{ animationDelay: '180ms' }}>
+              <div data-dashboard-id="incidentesPorCategoria" className="d-chart-card d-fadeup" style={{ animationDelay: '180ms' }}>
                 <SectionTitle icon={BarChart3} title="Disponibilidad · Categorías" iconColor="#be185d" />
                 <StatusLegend />
                 {chartDataCats.length === 0 ? <EmptyChart /> : (
                   <div style={{ width: '100%', height: 250 }}>
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={chartDataCats} margin={{ top: 10, right: 10, left: -20, bottom: 40 }}>
+                      <BarChart data={chartDataCats} margin={{ top: 20, right: 10, left: -20, bottom: 40 }}>
                         <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
                         <XAxis dataKey="nombre" axisLine={false} tickLine={false} tick={{ ...axisStyle, fontSize: 10 }} angle={-30} textAnchor="end" interval={0} />
                         <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ ...axisStyle, fill: '#d4d4d8' }} tickFormatter={v => `${v}%`} />
                         <Tooltip content={<CustomTooltip />} cursor={{ fill: 'var(--surface-2)', radius: 6 }} />
-                        <Bar dataKey="disponibilidad" radius={[5, 5, 0, 0]} barSize={20}>
+                        <Bar isAnimationActive={false} dataKey="disponibilidad" radius={[5, 5, 0, 0]} barSize={20}>
                           {chartDataCats.map((e, i) => <Cell key={i} fill={getDispColor(e.disponibilidad)} />)}
+                          <LabelList dataKey="disponibilidad" position="top" fill="#52525b" fontSize={10} fontWeight="bold" formatter={(value) => `${Number(value).toFixed(2)}%`} />
                         </Bar>
                       </BarChart>
                     </ResponsiveContainer>
@@ -758,13 +1173,14 @@ const Dashboard = () => {
               </div>
 
               {/* Card 3: Pie Chart */}
-              <div className="d-chart-card d-fadeup" style={{ animationDelay: '220ms' }}>
+              <div data-dashboard-id="incidentesPorProducto" className="d-chart-card d-fadeup" style={{ animationDelay: '220ms' }}>
                 <SectionTitle icon={Activity} title="Impacto por Producto" iconColor="var(--fuchsia)" />
                 {chartDataProds.length === 0 ? <EmptyChart green /> : (
                   <div style={{ width: '100%', height: 250 }}>
                     <ResponsiveContainer width="100%" height="100%">
                       <PieChart>
                         <Pie 
+                          isAnimationActive={false}
                           data={chartDataProds} 
                           cx="50%" 
                           cy="50%" // Centrado mejorado
@@ -785,8 +1201,68 @@ const Dashboard = () => {
               </div>
             </div>
 
+            {/* ── New Charts Row ── */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(340px,1fr))', gap: 14, marginTop: 20, marginBottom: 20 }}>
+              {/* Card 4: Monthly Trend */}
+              <div data-dashboard-id="tendenciaMensual" className="d-chart-card d-fadeup" style={{ animationDelay: '260ms' }}>
+                <SectionTitle icon={TrendingUp} title="Tendencia Mensual · Incidentes" iconColor="#0e7490" />
+                {monthlyTrend.length < 2 ? <EmptyChart /> : (
+                  <div style={{ width: '100%', height: 220 }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={monthlyTrend} margin={{ top: 10, right: 10, left: -20, bottom: 10 }}>
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
+                        <XAxis dataKey="mes" axisLine={false} tickLine={false} tick={{ ...axisStyle, fontSize: 10 }} />
+                        <YAxis axisLine={false} tickLine={false} tick={{ ...axisStyle, fill: '#d4d4d8' }} allowDecimals={false} />
+                        <Tooltip content={<LineTooltip unit=" incidentes" />} cursor={{ stroke: 'var(--border)', strokeDasharray: '4 4' }} />
+                        <Line isAnimationActive={false} type="monotone" dataKey="incidentes" stroke="#7c3aed" strokeWidth={2.5} dot={{ fill: '#7c3aed', r: 4 }} activeDot={{ r: 6 }} name="Incidentes" />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </div>
+
+              {/* Card 5: Top 5 Empresas */}
+              <div data-dashboard-id="top5Redes" className="d-chart-card d-fadeup" style={{ animationDelay: '300ms' }}>
+                <SectionTitle icon={Wifi} title="Top 5 · Redes con más caídas" iconColor="#c2410c" />
+                {topEmpresas.length === 0 ? <EmptyChart green /> : (
+                  <div style={{ width: '100%', height: 220 }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={topEmpresas} layout="vertical" margin={{ top: 5, right: 30, left: 10, bottom: 5 }}>
+                        <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="var(--border)" />
+                        <XAxis type="number" axisLine={false} tickLine={false} tick={{ ...axisStyle, fill: '#d4d4d8' }} />
+                        <YAxis dataKey="nombre" type="category" axisLine={false} tickLine={false} tick={{ ...axisStyle, fontSize: 9 }} width={110} />
+                        <Tooltip content={<LineTooltip unit=" min" />} cursor={{ fill: 'var(--surface-2)' }} />
+                        <Bar isAnimationActive={false} dataKey="minutos" radius={[0, 5, 5, 0]} barSize={16}>
+                          {topEmpresas.map((e) => <Cell key={e.id} fill={getRedColor(e.id)} />)}
+                          <LabelList dataKey="minutos" position="right" fill="#52525b" fontSize={10} fontWeight="bold" formatter={(value) => `${value} min`} />
+                        </Bar>
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </div>
+
+              {/* Card 6: MTTR Trend */}
+              <div data-dashboard-id="mttr" className="d-chart-card d-fadeup" style={{ animationDelay: '340ms' }}>
+                <SectionTitle icon={Clock} title="MTTR · Tiempo Promedio de Resolución" iconColor="#065f46" />
+                {mttrTrend.length < 2 ? <EmptyChart /> : (
+                  <div style={{ width: '100%', height: 220 }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={mttrTrend} margin={{ top: 10, right: 10, left: -20, bottom: 10 }}>
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
+                        <XAxis dataKey="mes" axisLine={false} tickLine={false} tick={{ ...axisStyle, fontSize: 10 }} />
+                        <YAxis axisLine={false} tickLine={false} tick={{ ...axisStyle, fill: '#d4d4d8' }} />
+                        <Tooltip content={<LineTooltip unit=" min" />} cursor={{ stroke: 'var(--border)', strokeDasharray: '4 4' }} />
+                        <Line isAnimationActive={false} type="monotone" dataKey="mttr" stroke="#16a34a" strokeWidth={2.5} dot={{ fill: '#16a34a', r: 4 }} activeDot={{ r: 6 }} name="MTTR" />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* ── Table ── */}
-            <div className="d-table-card d-fadeup" style={{ animationDelay: '260ms' }}>
+            <div data-dashboard-id="registroIncidentes" className="d-table-card d-fadeup" style={{ animationDelay: '260ms' }}>
               <div className="d-table-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <div style={{ width: 30, height: 30, borderRadius: 9, background: 'linear-gradient(135deg,#fef3c7,#fde68a)', border: '1px solid #fde68a', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
