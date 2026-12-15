@@ -55,8 +55,11 @@ services:
         sync: false # secreto: Render lo pide al desplegar, no se sube al repo
 
   # ------------------------- FRONTEND (React/Vite) --------------------------
-  - type: static
+  # type: web + runtime: static = sitio estático (sintaxis actual de Render)
+  # Nota: los sitios estáticos no llevan "plan", son gratis por defecto
+  - type: web
     name: bitacora-frontend
+    runtime: static
     rootDir: frontend
     # Reescribe env-config.js apuntando al backend real y compila
     buildCommand: sed -i "s|http://localhost:8000|https://$VITE_API_URL|" public/env-config.js && npm install && npm run build
