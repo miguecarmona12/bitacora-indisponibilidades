@@ -4,10 +4,15 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # Instalar dependencias del sistema necesarias
+# tzdata: necesario para que la variable TZ (America/Bogota) funcione
 RUN apt-get update && apt-get install -y \
     gcc \
     postgresql-client \
+    tzdata \
     && rm -rf /var/lib/apt/lists/*
+
+# Zona horaria por defecto (puede sobreescribirse con la variable TZ)
+ENV TZ=America/Bogota
 
 # Copiar requirements primero para aprovechar cache
 COPY requirements.txt .
