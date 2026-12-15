@@ -5,7 +5,8 @@
 # Uso:
 #   1. Entra a https://render.com e inicia sesión con tu cuenta de GitHub
 #   2. New + → Blueprint → selecciona este repositorio
-#   3. Render pedirá la GEMINI_API_KEY (se ingresa ahí, NO se sube al repo)
+#   3. Render pedirá AI_API_KEY, AI_BASE_URL y AI_MODEL
+#      (se copian del .env local, NO se suben al repo)
 #   4. Deploy → URLs finales:
 #        Frontend: https://bitacora-frontend.onrender.com
 #        Backend:  https://bitacora-backend.onrender.com/docs
@@ -45,14 +46,18 @@ services:
         value: https://bitacora-frontend.onrender.com
       - key: ADMIN_PASSWORD
         value: admin123
+      # Config IA — misma que usa tu .env local (proveedor openai/ModelArts).
+      # sync: false = Render pide el valor al desplegar, NO se sube al repo.
       - key: AI_PROVIDER
-        value: gemini
+        value: openai
+      - key: AI_API_KEY
+        sync: false # copiar del .env local
+      - key: AI_BASE_URL
+        sync: false # copiar del .env local
       - key: AI_MODEL
-        value: gemini-2.5-flash
+        sync: false # copiar del .env local
       - key: AI_MAX_TOKENS
         value: "4000"
-      - key: GEMINI_API_KEY
-        sync: false # secreto: Render lo pide al desplegar, no se sube al repo
 
   # ------------------------- FRONTEND (React/Vite) --------------------------
   # type: web + runtime: static = sitio estático (sintaxis actual de Render)
